@@ -302,6 +302,11 @@ export interface EventEnvelope {
 }
 
 export interface EventBus {
+  /**
+   * True when events can come from other processes. Those may arrive out of order, so consumers read missing
+   * lower sequence numbers from the state store before delivering a newer event.
+   */
+  readonly distributed?: boolean;
   publish(envelope: EventEnvelope): void;
   subscribe(
     filter: { tenantId?: string; sessionId?: string },

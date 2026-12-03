@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { LocalStateStore, ScheduleManager } from "../packages/core/src/index.ts";
+import { LocalStateStore, ScheduleManager, signWebhook } from "../packages/core/src/index.ts";
 import { OpenHarnessServer } from "../packages/server/src/server.ts";
 
 const tmp = (label: string) => fs.mkdtempSync(path.join(os.tmpdir(), `oh-${label}-`));
@@ -32,7 +32,8 @@ test("a triggered schedule runs to completion, survives a restart, and releases 
   });
   assert.equal(created.status, 201);
   const id = (created.body as { id: string }).id;
-  assert.equal((created.body as { webhookSecret: string }).webhookSecret, "hook-secret-value");
+  assert.equal((created.body as { webhookSecret?: string }).webhookSecret, undefined, "the secret is write-only");
+  assert.equal((created.body as { hasWebhookSecret: boolean }).hasWebhookSecret, true);
 
   const onDisk = fs.readFileSync(path.join(dataDir, "state.json"), "utf8");
   assert.ok(onDisk.includes(id));
@@ -42,7 +43,7 @@ test("a triggered schedule runs to completion, survives a restart, and releases 
   assert.equal(triggered.status, 202, JSON.stringify(triggered.body));
   const runId = (triggered.body as { runId: string }).runId;
 
-  type Info = { history: Array<{ runId: string; sessionId: string; status: string }>; webhookSecret?: string };
+  type Info = { history: Array<{ runId: string; sessionId: string; status: string }>; webhookSecret?: string; hasWebhookSecret?: boolean };
   const finished = await waitFor(
     async () => (await first.handleRequest("GET", `/v1/schedules/${id}`, {})).body as Info,
     (info) => info.history[0]?.status !== "running",
@@ -58,7 +59,13 @@ test("a triggered schedule runs to completion, survives a restart, and releases 
   const second = new OpenHarnessServer({ dataDir, workspaceRoot });
   const listed = await second.handleRequest("GET", "/v1/schedules", {});
   const restored = (listed.body as Array<Info & { id: string }>).find((s) => s.id === id)!;
-  assert.equal(restored.webhookSecret, "hook-secret-value");
+  assert.equal(restored.webhookSecret, undefined);
+  assert.equal(restored.hasWebhookSecret, true);
+  const signed = signWebhook("hook-secret-value", Math.floor(Date.now() / 1000), "{}");
+  assert.ok(
+    await second.scheduleManager.verifyWebhook(id, { timestamp: String(Math.floor(Date.now() / 1000)), signature: signed, body: "{}" }),
+    "the stored secret still verifies after a restart",
+  );
   assert.equal(restored.history.length, 1);
 
   const again = await second.handleRequest("POST", `/v1/schedules/${id}/trigger`, {});

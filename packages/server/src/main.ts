@@ -275,6 +275,13 @@ export function createHttpServer(
         );
         return send(res, out.status, out.body, out.headers);
       }
+      const webhookMatch = url.pathname.match(/^\/v1\/schedules\/([^/]+)\/webhook$/);
+      if (req.method === "POST" && webhookMatch) {
+        // Signed by the schedule's secret instead of a session, so it is handled before authentication.
+        const rawBody = await readRawBody(req, 64 * 1024);
+        const out = await app.handleScheduleWebhook(decodeURIComponent(webhookMatch[1]!), req.headers, rawBody);
+        return send(res, out.status, out.body);
+      }
       const identity = await app.authenticate(authHeaders);
       if (!identity) {
         return send(res, 401, { error: "unauthorized" });

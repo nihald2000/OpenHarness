@@ -51,6 +51,7 @@ import {
   ProviderHttpError,
   PostgresStateStore,
   RiskPolicyGate,
+  InvalidCronError,
   ScheduleManager,
   type EnqueuedScheduledRun,
   SessionCheckpointManager,
@@ -295,6 +296,7 @@ export class OpenHarnessServer {
   readonly runWorker: DurableRunWorker;
   readonly launcher: InProcessLauncher;
   private sweepInterval?: NodeJS.Timeout;
+  private scheduleTimer?: NodeJS.Timeout;
   private readonly runAborts = new Map<string, AbortController>();
   private readonly takeoverResumeMessages = new Map<string, Message>();
   private readonly takeoverTimers = new Map<string, NodeJS.Timeout>();
@@ -1586,6 +1588,51 @@ export class OpenHarnessServer {
       }
     }, 60_000);
     this.sweepInterval.unref?.();
+    // Cron schedules fire from here. Run it on one node only: slots are claimed inside this process.
+    if (process.env.OH_SCHEDULER_TICK !== "off") {
+      this.scheduleTimer = setInterval(() => void this.tickSchedules(), 30_000);
+      this.scheduleTimer.unref?.();
+    }
+  }
+
+  private async tickSchedules(): Promise<void> {
+    try {
+      const { fired, skipped } = await this.scheduleManager.tick();
+      for (const run of fired) this.log.info(`Cron schedule ${run.scheduleId} started run ${run.runId}`);
+      for (const item of skipped) this.log.info(`Cron schedule ${item.scheduleId} did not run: ${item.reason}`);
+    } catch (err) {
+      this.log.error({ err }, "schedule tick failed");
+    }
+  }
+
+  /**
+   * Public entry point for `POST /v1/schedules/:id/webhook`. There is no session: the HMAC signature is the
+   * credential, and every failure looks the same.
+   */
+  async handleScheduleWebhook(
+    scheduleId: string,
+    headers: Record<string, string | string[] | undefined>,
+    rawBody: Buffer
+  ): Promise<{ status: number; body: unknown }> {
+    const header = (name: string) => {
+      const value = headers[name];
+      return Array.isArray(value) ? value[0] : value;
+    };
+    const verified = await this.scheduleManager.verifyWebhook(scheduleId, {
+      timestamp: header("x-openharness-timestamp"),
+      signature: header("x-openharness-signature"),
+      body: rawBody,
+    });
+    if (!verified) return { status: 401, body: { error: "Invalid webhook signature" } };
+    try {
+      const res = await this.scheduleManager.triggerSchedule(scheduleId, `${verified.tenantId}:default`, {
+        tenantId: verified.tenantId,
+      });
+      return { status: res.triggered ? 202 : 409, body: res };
+    } catch (err) {
+      if (err instanceof HttpError) return { status: err.status, body: { error: err.message } };
+      throw err;
+    }
   }
 
   async stop(): Promise<void> {
@@ -1595,6 +1642,10 @@ export class OpenHarnessServer {
     if (this.sweepInterval) {
       clearInterval(this.sweepInterval);
       this.sweepInterval = undefined;
+    }
+    if (this.scheduleTimer) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = undefined;
     }
     for (const handle of this.activeSandboxes.values()) {
       const provider = this.providers.get(handle.providerId);
@@ -1843,9 +1894,25 @@ export class OpenHarnessServer {
       );
     };
 
+    // Events from other nodes can arrive out of order. Writing 6 before 5 would make `write` drop 5, so with a
+    // distributed bus each live event waits behind a store read of anything below it (see EventBus.distributed).
+    const distributed = (this.eventBus as { distributed?: boolean }).distributed === true;
+    let ordered: Promise<void> = Promise.resolve();
+    const live = (e: EventEnvelope) => {
+      if (!distributed) return write(e);
+      ordered = ordered
+        .then(async () => {
+          if (e.event.type !== "part.delta" && e.seq > last + 1) {
+            const missing = await this.stateStore.listEventsAfter(id.tenantId, last, sessionId);
+            for (const earlier of missing) if (earlier.seq < e.seq) write(earlier);
+          }
+          write(e);
+        })
+        .catch(() => write(e));
+    };
     const unsubscribe = this.eventBus.subscribe(
       { tenantId: id.tenantId, sessionId },
-      (e) => (replaying ? pending.push(e) : write(e))
+      (e) => (replaying ? pending.push(e) : live(e))
     );
 
     const rawHistorical = await this.stateStore.listEventsAfter(
@@ -1863,7 +1930,7 @@ export class OpenHarnessServer {
     }
     for (const e of historical) write(e);
     replaying = false;
-    for (const e of pending) write(e);
+    for (const e of pending) live(e);
 
     res.write("retry: 1000\n\n");
     const ping = setInterval(() => {
@@ -3636,7 +3703,9 @@ export class OpenHarnessServer {
     if (method === "POST" && pathname === "/v1/schedules") {
       const payload = body ?? {};
       if (payload.webhookSecret && cannotStoreSecrets) return secretKeyRequired;
-      const created = await this.scheduleManager.create({
+      let created;
+      try {
+        created = await this.scheduleManager.create({
         tenantId,
         name: String(payload.name ?? "Scheduled Task"),
         cron: typeof payload.cron === "string" ? payload.cron : undefined,
@@ -3649,7 +3718,11 @@ export class OpenHarnessServer {
         sandboxSpec: payload.sandboxSpec as Record<string, unknown> | undefined,
         budget: payload.budget as Record<string, unknown> | undefined,
         concurrency: typeof payload.concurrency === "number" ? payload.concurrency : 1,
-      });
+        });
+      } catch (err) {
+        if (err instanceof InvalidCronError) return { status: 400, body: { error: err.message } };
+        throw err;
+      }
       return { status: 201, body: created };
     }
     const schedTriggerMatch = pathname.match(/^\/v1\/schedules\/([^/]+)\/trigger$/);
@@ -3682,8 +3755,13 @@ export class OpenHarnessServer {
       }
       if (method === "PATCH") {
         if (body?.webhookSecret && cannotStoreSecrets) return secretKeyRequired;
-        const s = await this.scheduleManager.update(schedId, (body ?? {}) as Record<string, unknown>, existing.tenantId);
-        return s ? { status: 200, body: s } : { status: 404, body: { error: "Not found" } };
+        try {
+          const s = await this.scheduleManager.update(schedId, (body ?? {}) as Record<string, unknown>, existing.tenantId);
+          return s ? { status: 200, body: s } : { status: 404, body: { error: "Not found" } };
+        } catch (err) {
+          if (err instanceof InvalidCronError) return { status: 400, body: { error: err.message } };
+          throw err;
+        }
       }
       if (method === "DELETE") {
         await this.scheduleManager.delete(schedId, existing.tenantId);

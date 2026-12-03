@@ -153,7 +153,10 @@ export interface ScheduleRecord {
   id: string;
   name: string;
   cron?: string;
+  /** Write-only: accepted on create and update, never returned. */
   webhookSecret?: string;
+  /** True when a webhook secret is stored. */
+  hasWebhookSecret?: boolean;
   enabled: boolean;
   mode: RunMode;
   agent: string;

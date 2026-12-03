@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { ScheduleManager } from "./index.ts";
 export { ScheduleManager };
+export { signWebhook } from "./index.ts";
 
 export function verifyWebhookSignature(
   payload: string,

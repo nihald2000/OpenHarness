@@ -1,5 +1,14 @@
+import crypto from "node:crypto";
 import type { RunMode, ScheduleRecord } from "@openharness/sdk";
 import { wrapUntrustedContent } from "../security/risk.ts";
+import { InvalidCronError, nextCronRun, parseCron } from "./cron.ts";
+
+export { InvalidCronError, nextCronRun, parseCron } from "./cron.ts";
+
+/** The `X-OpenHarness-Signature` value for a webhook call: `sha256=` plus HMAC-SHA256 of `<timestamp>.<body>`. */
+export function signWebhook(secret: string, timestamp: string | number, body: Buffer | string): string {
+  return `sha256=${crypto.createHmac("sha256", secret).update(`${timestamp}.`).update(body).digest("hex")}`;
+}
 
 export interface ScheduleHistoryEntry {
   runId: string;
@@ -12,6 +21,8 @@ export interface ScheduleHistoryEntry {
 export interface ScheduleInfo extends ScheduleRecord {
   tenantId?: string;
   history: ScheduleHistoryEntry[];
+  /** The secret itself is never returned. */
+  hasWebhookSecret?: boolean;
 }
 
 export interface EnqueuedScheduledRun {
@@ -48,6 +59,10 @@ type StoredSchedule = ScheduleRecord & {
 
 /** Finished runs kept per schedule. Running entries are never trimmed. */
 const MAX_FINISHED_HISTORY = 50;
+/** A cron slot missed by more than this (the server was down, say) is skipped, not run late. */
+const CRON_GRACE_MS = 5 * 60_000;
+/** Webhook timestamps must be this close to the server clock, and a signature is accepted once. */
+const WEBHOOK_TOLERANCE_SEC = 300;
 
 class MemoryScheduleStore implements ScheduleStore {
   private records = new Map<string, ScheduleRecord & { tenantId: string }>();
@@ -72,8 +87,9 @@ class MemoryScheduleStore implements ScheduleStore {
  * and marks GitHub issue bodies as tainted untrusted input.
  *
  * Records are read from the store on every call, so they survive restarts. Concurrency checks are
- * serialized inside one process only; two API processes can still race on the same schedule.
- * Nothing here fires `cron` expressions: runs start only through `triggerSchedule`.
+ * serialized inside one process only; two API processes can still race on the same schedule, so
+ * run `tick` on one node. `tick` fires `cron` schedules (UTC) and webhooks are checked by
+ * `verifyWebhook`; both end in `triggerSchedule`.
  */
 export class ScheduleManager {
   private readonly store: ScheduleStore;
@@ -81,6 +97,7 @@ export class ScheduleManager {
   private readonly onEnqueueRun?: (req: EnqueuedScheduledRun) => Promise<{ runId: string; sessionId: string }>;
   private readonly resolveRunStatus?: (tenantId: string, runId: string) => Promise<ScheduleHistoryEntry["status"]>;
   private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly seenWebhooks = new Map<string, number>();
 
   constructor(opts?: {
     store?: ScheduleStore;
@@ -110,12 +127,13 @@ export class ScheduleManager {
   async create(input: Omit<ScheduleInfo, "id" | "history"> & { id?: string }): Promise<ScheduleInfo> {
     const id = input.id ?? `sched_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const tenantId = input.tenantId ?? "default";
+    const enabled = input.enabled ?? true;
     const record: StoredSchedule = {
       id,
       tenantId,
       name: input.name,
-      cron: input.cron,
-      enabled: input.enabled ?? true,
+      cron: input.cron || undefined,
+      enabled,
       mode: input.mode ?? "task",
       agent: input.agent ?? "assistant",
       prompt: input.prompt,
@@ -125,6 +143,8 @@ export class ScheduleManager {
       history: [],
       ...this.sealSecret(input.webhookSecret),
     };
+    const nextRunAt = this.planNextRun(record, Date.now());
+    if (nextRunAt !== undefined) record.nextRunAt = nextRunAt;
     await this.store.saveSchedule(tenantId, record);
     return this.present(record, tenantId);
   }
@@ -142,9 +162,20 @@ export class ScheduleManager {
         history: _history,
         webhookSecretEnc: _enc,
         webhookSecret,
+        // Run bookkeeping belongs to the server.
+        nextRunAt: _next,
+        lastRunAt: _last,
+        activeRunId: _active,
+        hasWebhookSecret: _has,
         ...changes
-      } = patch as Partial<StoredSchedule>;
+      } = patch as Partial<StoredSchedule> & { hasWebhookSecret?: boolean };
       const next: StoredSchedule = { ...current.record, ...changes, id };
+      if (typeof next.cron === "string" && !next.cron.trim()) delete next.cron;
+      if ("cron" in changes || "enabled" in changes) {
+        const nextRunAt = this.planNextRun(next, Date.now());
+        if (nextRunAt === undefined) delete next.nextRunAt;
+        else next.nextRunAt = nextRunAt;
+      }
       if (webhookSecret !== undefined) {
         delete next.webhookSecret;
         delete next.webhookSecretEnc;
@@ -225,6 +256,80 @@ export class ScheduleManager {
     });
   }
 
+  /**
+   * Checks a webhook call: `signature` must be `sha256=` plus the hex HMAC-SHA256, keyed with the schedule's
+   * secret, of `<timestamp>.<raw body>`, where `timestamp` is Unix seconds within five minutes of now.
+   * Returns the owning tenant, or null for every kind of failure so callers cannot tell them apart.
+   */
+  async verifyWebhook(
+    id: string,
+    input: { timestamp?: string; signature?: string; body: Buffer | string; now?: number }
+  ): Promise<{ tenantId: string } | null> {
+    const now = input.now ?? Date.now();
+    for (const [key, expires] of this.seenWebhooks) if (expires <= now) this.seenWebhooks.delete(key);
+    const found = await this.find(id);
+    const secret = found ? this.readSecret(found.record) : undefined;
+    // Compute the MAC even when there is nothing to compare, so timing does not reveal which schedules exist.
+    const timestamp = input.timestamp ?? "";
+    const expected = crypto
+      .createHmac("sha256", secret ?? crypto.randomBytes(32))
+      .update(`${timestamp}.`)
+      .update(input.body)
+      .digest();
+    const match = /^sha256=([0-9a-f]{64})$/i.exec(input.signature ?? "");
+    const given = match ? Buffer.from(match[1]!, "hex") : Buffer.alloc(32);
+    const signatureOk = crypto.timingSafeEqual(expected, given) && Boolean(match);
+    const fresh = /^\d{9,12}$/.test(timestamp) && Math.abs(now / 1000 - Number(timestamp)) <= WEBHOOK_TOLERANCE_SEC;
+    if (!found || !secret || !signatureOk || !fresh || !found.record.enabled) return null;
+    const replayKey = `${id}:${match![1]!.toLowerCase()}`;
+    if (this.seenWebhooks.has(replayKey)) return null;
+    this.seenWebhooks.set(replayKey, now + 2 * WEBHOOK_TOLERANCE_SEC * 1000);
+    return { tenantId: found.tenantId };
+  }
+
+  /**
+   * Starts every cron schedule whose slot has arrived. A slot is claimed (by moving `nextRunAt`) before the run is
+   * started, so one process never fires a slot twice. Slots missed by more than five minutes are skipped.
+   */
+  async tick(now = Date.now()): Promise<{
+    fired: Array<{ scheduleId: string; runId: string }>;
+    skipped: Array<{ scheduleId: string; reason: string }>;
+  }> {
+    const fired: Array<{ scheduleId: string; runId: string }> = [];
+    const skipped: Array<{ scheduleId: string; reason: string }> = [];
+    for (const candidate of await this.store.listAllSchedules()) {
+      if (!candidate.enabled || !candidate.cron) continue;
+      const { tenantId, id } = candidate;
+      try {
+        const due = await this.exclusive(tenantId, async () => {
+          const current = await this.find(id, tenantId);
+          const record = current?.record;
+          if (!record || !record.enabled || !record.cron) return false;
+          const upcoming = nextCronRun(record.cron, now) ?? undefined;
+          const scheduled = record.nextRunAt;
+          if (scheduled === undefined || scheduled > now) {
+            if (scheduled === undefined && upcoming !== undefined) {
+              await this.store.saveSchedule(tenantId, { ...record, nextRunAt: upcoming } as StoredSchedule);
+            }
+            return false;
+          }
+          const next: StoredSchedule = { ...record };
+          if (upcoming === undefined) delete next.nextRunAt;
+          else next.nextRunAt = upcoming;
+          await this.store.saveSchedule(tenantId, next);
+          return now - scheduled <= CRON_GRACE_MS;
+        });
+        if (!due) continue;
+        const result = await this.triggerSchedule(id, `${tenantId}:default`, { tenantId });
+        if (result.triggered && result.runId) fired.push({ scheduleId: id, runId: result.runId });
+        else skipped.push({ scheduleId: id, reason: result.reason ?? "not triggered" });
+      } catch (error) {
+        skipped.push({ scheduleId: id, reason: (error as Error).message });
+      }
+    }
+    return { fired, skipped };
+  }
+
   async completeScheduledRun(id: string, runId: string, status: "completed" | "failed"): Promise<void> {
     const found = await this.find(id);
     if (!found) return;
@@ -254,25 +359,37 @@ export class ScheduleManager {
     );
   }
 
+  /** Validates the schedule's cron and returns its next slot, or undefined when it has none. */
+  private planNextRun(record: StoredSchedule, from: number): number | undefined {
+    if (!record.cron) return undefined;
+    parseCron(record.cron);
+    const next = nextCronRun(record.cron, from);
+    if (next === null) throw new InvalidCronError("This cron expression never matches a real date");
+    return record.enabled ? next : undefined;
+  }
+
+  private readSecret(record: StoredSchedule): string | undefined {
+    if (record.webhookSecretEnc && this.secrets) {
+      try {
+        return this.secrets.decrypt(record.webhookSecretEnc);
+      } catch {
+        return undefined; // The server key changed. The stored value is left untouched.
+      }
+    }
+    return record.webhookSecret || undefined;
+  }
+
   private sealSecret(secret: string | undefined): Pick<StoredSchedule, "webhookSecret" | "webhookSecretEnc"> {
     if (!secret) return {};
     return this.secrets ? { webhookSecretEnc: this.secrets.encrypt(secret) } : { webhookSecret: secret };
   }
 
   private async present(record: StoredSchedule, tenantId: string): Promise<ScheduleInfo> {
-    const { webhookSecretEnc, history, ...rest } = record;
-    let webhookSecret = rest.webhookSecret;
-    if (webhookSecretEnc && this.secrets) {
-      try {
-        webhookSecret = this.secrets.decrypt(webhookSecretEnc);
-      } catch {
-        webhookSecret = undefined; // The server key changed. The stored value is left untouched.
-      }
-    }
+    const { webhookSecretEnc: _enc, webhookSecret: _secret, history, ...rest } = record;
     return structuredClone({
       ...rest,
       tenantId,
-      webhookSecret,
+      hasWebhookSecret: Boolean(this.readSecret(record)),
       history: await this.refresh(tenantId, history ?? []),
     });
   }

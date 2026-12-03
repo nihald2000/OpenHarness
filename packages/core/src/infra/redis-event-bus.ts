@@ -33,6 +33,7 @@ function createIoRedis(url: string): RedisPubSubClient {
  * published in seq order by their writer, because consumers drop anything at or below their cursor.
  */
 export class RedisEventBus implements EventBus {
+  readonly distributed = true;
   private readonly local = new InProcessEventBus();
   private readonly origin = crypto.randomUUID();
   private readonly channel: string;
