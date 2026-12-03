@@ -76,6 +76,8 @@ export interface VerifyFailureRecord {
   signature: string;
   condensedError: string;
   failedCommands: string[];
+  /** Full bounded output, read on demand through `unfold_attempt`. */
+  detail?: string;
 }
 
 export interface RunState {
@@ -189,6 +191,8 @@ export interface ProviderTurnRequest {
   tenantId?: string;
   model: string;
   systemPrompt: string;
+  /** Per-turn context kept out of the cacheable prefix. */
+  volatileContext?: string;
   messages: Message[];
   tools: Array<{
     name: string;
@@ -275,6 +279,7 @@ export interface PolicyGate {
 
 export interface ContextPrepareResult {
   systemPrompt: string;
+  volatileContext?: string;
   messages: Message[];
   estimatedTokens: number;
   compacted?: boolean;
@@ -345,6 +350,8 @@ export interface StateStore {
   getSchedule(tenantId: string, id: string): Promise<import("@openharness/sdk").ScheduleRecord | null>;
   listSchedules(tenantId: string): Promise<import("@openharness/sdk").ScheduleRecord[]>;
   deleteSchedule(tenantId: string, id: string): Promise<void>;
+  /** Crosses tenants: only for admin callers. */
+  listAllSchedules(): Promise<Array<import("@openharness/sdk").ScheduleRecord & { tenantId: string }>>;
 }
 
 export interface VerificationCheckResult {
@@ -397,6 +404,8 @@ export interface EngineDeps {
   /** Returns the cancellation signal for a run so in-flight model and tool calls can be interrupted. */
   signalFor?: (runId: string) => AbortSignal | undefined;
   ensureSandbox?: (state: RunState) => Promise<{ id: string; workspacePath: string }>;
+  /** When true, the sandbox boots before the first tool that needs it instead of at step start. */
+  deferSandbox?: (state: RunState) => boolean;
   onPauseSandbox?: (state: RunState) => Promise<{ snapshotId?: string } | void>;
   onResumeSandbox?: (state: RunState) => Promise<{ sandboxHandleId: string }>;
   prepareAttachments?: (state: RunState, messages: Message[]) => Promise<Message[]>;

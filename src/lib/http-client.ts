@@ -570,6 +570,13 @@ export class HttpOpenHarnessClient {
     delete: async (id: string): Promise<void> => this.request<void>("DELETE", `/v1/user/providers/${encodeURIComponent(id)}`),
   };
 
+  readonly openRouter = {
+    start: async (callbackUrl: string): Promise<{ authorizeUrl: string }> =>
+      this.request<{ authorizeUrl: string }>("POST", "/v1/auth/openrouter/start", { callbackUrl }),
+    exchange: async (code: string, state: string): Promise<TenantProviderView> =>
+      this.request<TenantProviderView>("POST", "/v1/auth/openrouter/exchange", { code, state }),
+  };
+
   readonly secrets = {
     list: async (): Promise<SecretItem[]> => {
       return this.request<SecretItem[]>("GET", "/v1/admin/secrets");

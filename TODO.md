@@ -9,6 +9,16 @@
 - [ ] Build the Modal image and exercise PostgreSQL/Redis initialization plus live browser WebSocket/control in the deployed hub.
 - [ ] Verify live Modal HTTPS WebSocket ingress and takeover/resume after deployment; this requires a live deployment and is not covered by local checks.
 
+## Frontier upgrade
+- [x] Prompt caching, context folding, lazy sandbox boot, persistent schedules, Redis event bus (component level), Responses wire, ChatGPT sign-in, OpenRouter connect, experimental Rust executor.
+- [x] `npm run typecheck`, `npm run build:web`, focused tests for each item, and a Postgres/Redis replay run pass. Full suite: all pass except the pre-existing pinned-hub test.
+- [ ] Wire Postgres (`pg.Pool`, migrations, separate job table) and `RedisEventBus` into the server; add two-node replay coverage.
+- [ ] Cron tick loop, webhook verification, and a distributed concurrency guard for schedules; stop returning `webhookSecret` from `GET`.
+- [ ] Exercise real OpenAI, ChatGPT plan, OpenRouter, Anthropic and Modal paths; none were reachable from the build environment.
+- [ ] Wire `TaskLocalSkillBuffer`, add `session_get_events`, and make old-tool-result clearing cache-friendly.
+- [ ] Fix or retire the pre-existing failing test `pinned hub backgrounds foreground dev servers, rewrites preview navigation, and filters cache files` (expects 448, gets 457).
+- [ ] Decide whether the Rust executor grows into a `packages/sandboxd` replacement; confirm Landlock support under Modal first.
+
 ## Guest-owned provider settings
 - [x] Expose personal model-provider settings in guest Settings while keeping admin-wide settings and secrets restricted.
 - [x] Store guest provider configs by tenant, encrypt API keys at rest, omit credentials from responses, and apply only that tenant's endpoint when its model is selected.

@@ -297,6 +297,7 @@ export class DurableRunWorker implements RunWorker {
       mode: prev.mode,
       clientTurnId: prev.clientTurnId,
       attachmentIds: prev.attachmentIds,
+      taintSources: prev.taintSources,
       tools: prev.snapshot.tools,
       limits: prev.snapshot.limits,
     });
@@ -356,6 +357,10 @@ export class DurableRunWorker implements RunWorker {
             sandboxHandleId: run.sandboxHandleId ?? session?.sandboxHandleId ?? null,
             attachmentIds: run.attachmentIds,
           });
+      if (!existingCp && run.taintSources) {
+        state.tainted = true;
+        state.taintSources = [...run.taintSources];
+      }
       state.initialPrompt ??= run.prompt;
 
       const loopGuard =

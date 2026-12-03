@@ -116,6 +116,7 @@ export class RunStateMachine {
       lastHeartbeatAt: now,
       clientTurnId: input.clientTurnId,
       attachmentIds: input.attachmentIds,
+      taintSources: input.taintSources,
       snapshot,
       pendingQuestion: null,
       questionsAsked: 0,

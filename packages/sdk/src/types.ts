@@ -46,6 +46,7 @@ export interface TokenUsage {
   output: number;
   reasoning?: number;
   cacheRead?: number;
+  cacheWrite?: number;
   estimated?: boolean;
 }
 

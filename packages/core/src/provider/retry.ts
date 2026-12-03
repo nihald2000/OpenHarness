@@ -23,6 +23,10 @@ export function classifyProviderError(err: unknown): ClassifiedProviderError {
   const headers = (err as { headers?: Record<string, string> | Headers })?.headers;
   const retryAfterMs = parseRetryAfterMs(headers);
 
+  if ((err as { terminal?: boolean })?.terminal) {
+    return { category: "terminal", status, reason: msg };
+  }
+
   // Check context overflow patterns first
   if (
     /context_length_exceeded|maximum context length|prompt is too long|too many tokens|context window/i.test(

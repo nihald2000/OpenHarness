@@ -371,6 +371,12 @@ export class LocalStateStore implements StateStore {
       .map(({ tenantId: _tenantId, ...schedule }) => structuredClone(schedule));
   }
 
+  async listAllSchedules(): Promise<Array<ScheduleRecord & { tenantId: string }>> {
+    return Object.values(this.doc.schedules ?? {}).map((record) =>
+      structuredClone({ ...record, tenantId: record.tenantId ?? "default" })
+    );
+  }
+
   async deleteSchedule(tenantId: string, id: string): Promise<void> {
     delete this.doc.schedules?.[`${tenantId}:${id}`];
     this.persistToDisk(true);

@@ -23,6 +23,8 @@ import {
   mapPhaseToSessionStatus,
 } from "./phases.ts";
 import { supportsVisionModel } from "../provider/wire-messages.ts";
+import { buildAttemptDetail } from "../context/folding.ts";
+import { toolNeedsSandbox } from "../tools/catalog.ts";
 
 export const MAX_STEPS_WRAPUP_PROMPT =
   "You have reached the execution budget limit for this run. Tools are now disabled. Summarize completed work, current file state, any remaining tasks, and recommended next steps concisely.";
@@ -154,6 +156,17 @@ async function emitAndPersist(
   events.push(ev);
   const env = await deps.stateStore.appendEvent(state.tenantId, state.sessionId, ev);
   deps.eventBus.publish(env);
+}
+
+async function bootSandbox(deps: EngineDeps, state: RunState): Promise<void> {
+  if (state.sandboxHandleId || !deps.ensureSandbox) return;
+  const handle = await deps.ensureSandbox(state);
+  state.sandboxHandleId = handle.id;
+}
+
+/** Boots a deferred sandbox before a tool runs. Non-deferred runs were provisioned at step start. */
+async function bootDeferredSandbox(deps: EngineDeps, state: RunState, toolName: string): Promise<void> {
+  if (deps.deferSandbox?.(state) && toolNeedsSandbox(toolName)) await bootSandbox(deps, state);
 }
 
 async function transitionPhase(
@@ -425,13 +438,11 @@ export async function runStep(
   // Ask mode is a model-only conversation and must work without a sandbox.
   // Provision one for task modes, or when a chat explicitly selects a remote runtime.
   if (
-    !state.sandboxHandleId &&
-    deps.ensureSandbox &&
     state.mode !== "ask" &&
-    (state.mode !== "chat" || (state.runtime && state.runtime !== "local"))
+    (state.mode !== "chat" || (state.runtime && state.runtime !== "local")) &&
+    !deps.deferSandbox?.(state)
   ) {
-    const h = await deps.ensureSandbox(state);
-    state.sandboxHandleId = h.id;
+    await bootSandbox(deps, state);
   }
 
   // 1. Handle pending approval state
@@ -453,6 +464,7 @@ export async function runStep(
       }
       const toolDef = deps.toolRouter.getTool(inflight.tool);
       if (inflight.idempotent && toolDef) {
+        await bootDeferredSandbox(deps, state, toolDef.name);
         const res = await deps.toolRouter.executeTool(
           inflight.callId,
           inflight.tool,
@@ -598,6 +610,8 @@ export async function runStep(
 
   // 4. Testing phase execution (Phase F.2)
   if (state.phase === "testing" && deps.onRunVerification) {
+    // Verification passes vacuously without a sandbox, so a deferred one must exist by now.
+    if (deps.deferSandbox?.(state)) await bootSandbox(deps, state);
     const vResult = await deps.onRunVerification(state);
     if (await loadRequestedTakeover(deps, state)) {
       await pauseForBrowserTakeover(deps, state, events);
@@ -645,6 +659,7 @@ export async function runStep(
         signature: vResult.signature,
         condensedError: vResult.condensedError,
         failedCommands: vResult.results.filter((r) => !r.passed).map((r) => r.command),
+        detail: buildAttemptDetail(vResult.results),
       });
       const maxFix = Number(process.env.OH_MAX_FIX_ATTEMPTS ?? 5);
       const noProgress = Boolean(prev && prev.signature && prev.signature === vResult.signature);
@@ -790,6 +805,7 @@ export async function runStep(
     systemPrompt: pauseForInputBudget
       ? "Summarize progress and concrete next steps for the user. No tools are available."
       : ctxPrepared.systemPrompt,
+    volatileContext: pauseForInputBudget ? undefined : ctxPrepared.volatileContext,
     messages: providerMessages,
     tools: (pauseForInputBudget ? [] : availableTools).map((t) => ({
       name: t.name,
@@ -826,6 +842,9 @@ export async function runStep(
     state.usage.output += turnResponse.usage.output || 0;
     state.usage.reasoning = (state.usage.reasoning || 0) + (turnResponse.usage.reasoning || 0);
     state.usage.cacheRead = (state.usage.cacheRead || 0) + (turnResponse.usage.cacheRead || 0);
+    if (turnResponse.usage.cacheWrite) {
+      state.usage.cacheWrite = (state.usage.cacheWrite || 0) + turnResponse.usage.cacheWrite;
+    }
     if (turnResponse.usage.estimated) {
       state.usage.estimated = true;
     }
@@ -936,6 +955,8 @@ export async function runStep(
         await persistStepCheckpoint(deps, state);
         continue;
       }
+
+      await bootDeferredSandbox(deps, state, toolDef.name);
 
       // Automatic shadow-git checkpoint before the first mutating call of each step (§11 Phase I)
       if (!toolDef.readOnly && !checkpointedBeforeMutating && deps.onCreateCheckpoint) {
@@ -1425,6 +1446,7 @@ export async function applyPermissionDecisionToState(
         startedAt,
       },
     ];
+    await bootDeferredSandbox(deps, next, toolDef.name);
     await persistStepCheckpoint(deps, next);
 
     const execResult = await deps.toolRouter.executeTool(req.callId, toolDef.name, inputObj, {

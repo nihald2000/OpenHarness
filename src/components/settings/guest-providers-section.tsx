@@ -4,6 +4,7 @@ import { client, type TenantProviderView } from "@/lib/client";
 import { errorMessage } from "@/lib/format";
 import { useApp, useCatalog } from "@/lib/hooks";
 import { buttonPrimary, buttonSecondary, Card, inputCls, SectionHeading } from "./controls";
+import { OpenRouterConnect } from "./openrouter-connect";
 
 const PROVIDER_ID_RE = /^[a-zA-Z0-9_-]{1,40}$/;
 
@@ -70,6 +71,7 @@ export function GuestProvidersSection() {
   return (
     <div className="space-y-4">
       <SectionHeading title="Your model providers" description="Add a personal OpenAI-compatible endpoint. Provider URLs and encrypted credentials are scoped to this guest account; server-wide admin secrets stay private." />
+      <OpenRouterConnect version={providers.length} onChange={() => void load()} />
       <Card title="Saved providers">
         {providers.length === 0 ? <p className="py-2 text-muted">No personal providers yet. Models configured by the server remain available above.</p> : (
           <div className="space-y-2">

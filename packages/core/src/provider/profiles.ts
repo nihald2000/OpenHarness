@@ -30,6 +30,25 @@ export const CONSERVATIVE_DEFAULT_PROFILE: ModelProfile = {
   maxTools: 64,
 };
 
+/**
+ * Models reached with a ChatGPT plan (`chatgpt/<slug>`). The context window is deliberately
+ * conservative because the slug list changes; override it per model if needed.
+ */
+export const CHATGPT_PLAN_PROFILE: ModelProfile = {
+  wire: "openai-responses",
+  contextWindow: 128_000,
+  maxOutputTokens: 16_384,
+  outputParam: "max_completion_tokens",
+  toolCalling: "native",
+  streamingToolCalls: true,
+  parallelToolCalls: "supported",
+  promptCaching: "automatic",
+  reasoningField: "reasoning",
+  usageInStream: true,
+  strictSchemas: false,
+  supportsVision: true,
+};
+
 export const BUILT_IN_MODEL_PROFILES: Record<string, ModelProfile> = {
   "muse-glimmer": {
     wire: "openai-chat", contextWindow: 131_072, maxOutputTokens: 16_384,
@@ -404,6 +423,9 @@ export function resolveModelProfile(
     };
   }
   const normalizedModelId = modelId.toLowerCase();
+  if (modelId.startsWith("chatgpt/")) {
+    return { ...CHATGPT_PLAN_PROFILE, ...(overrides?.[modelId] ?? {}) };
+  }
   if (["muse-glimmer", "meta-models/muse-glimmer-30b", "muse-glimmer-30b", "redhatai/muse-glimmer-30b-fp8-block"].includes(normalizedModelId)) {
     return { ...BUILT_IN_MODEL_PROFILES["muse-glimmer"]!, ...(overrides?.[modelId] ?? {}) };
   }

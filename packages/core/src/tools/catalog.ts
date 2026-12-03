@@ -21,11 +21,12 @@ import { resolveInside, PathEscapeError } from "../util/safe-path.ts";
 import { assertSafeExternalUrl, fetchSafeExternal } from "../util/safe-url.ts";
 import { SkillsRegistry } from "../skills/registry.ts";
 import { McpClientManager } from "../mcp/client.ts";
+import { unfoldAttempt } from "../context/folding.ts";
 
 const IGNORED_WORKSPACE_DIRS = new Set(["node_modules", ".git", "dist", ".openharness"]);
 
 const READ_TOOL_NAMES = ["read_file", "list", "glob", "search", "ask_user"] as const;
-const BUILD_TOOL_NAMES = ["write_file", "edit", "apply_patch", "bash", "verify", "delegate", "todo_write", "update_plan", "request_takeover", "service_start"] as const;
+const BUILD_TOOL_NAMES = ["write_file", "edit", "apply_patch", "bash", "verify", "delegate", "todo_write", "update_plan", "request_takeover", "service_start", "unfold_attempt"] as const;
 const WEB_TOOL_NAMES = ["process_start", "process_logs", "process_stop", "preview_url", "browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_press", "browser_screenshot", "browser_console", "browser_check_def", "browser_check_run", "visual_segment_audit"] as const;
 const WEB_INTENT = /\b(web|ui|page|browser|frontend|react|vue|svelte|vite|next|html|css|preview|dev server|express|api server)\b/i;
 const DOC_TOOL_NAMES = ["generate_image", "render_document_preview", "visual_segment_audit"] as const;
@@ -370,6 +371,7 @@ export const HOST_TOOLS = new Set([
   "mcp_list_servers",
   "mcp_call_tool",
   "mcp_connect_server",
+  "unfold_attempt",
 ]);
 
 /**
@@ -382,6 +384,31 @@ export const SANDBOX_CONTROL_TOOLS = new Set([
   "sandbox_stop",
 ]);
 
+/**
+ * Tools that only touch control-plane state, so a deferred sandbox need not boot for them.
+ * This is an allowlist: anything not named here (including delegate, MCP and unknown tools) boots one.
+ */
+const SANDBOX_FREE_TOOLS = new Set([
+  "load_tools",
+  "update_plan",
+  "plan",
+  "todo_write",
+  "todowrite",
+  "todo_read",
+  "ask_user",
+  "unfold_attempt",
+  "word_count",
+  "webfetch",
+  "websearch",
+  "skill",
+  "load_skill",
+  "list_skills",
+]);
+
+export function toolNeedsSandbox(name: string): boolean {
+  return !SANDBOX_FREE_TOOLS.has(name);
+}
+
 export interface SandboxToolRouterOptions {
   workspaceRoot: string;
   dataDir?: string;
@@ -389,6 +416,8 @@ export interface SandboxToolRouterOptions {
   mcpManager?: McpClientManager;
   sandboxEnabled?: boolean;
   ensureSandbox?: (state: RunState) => Promise<{ id: string; workspacePath: string }>;
+  /** True for remote runtimes: a failed boot must be an error, never a fallback to the host. */
+  requiresRemoteSandbox?: (state: RunState) => boolean;
   requestSandbox?: (handleId: string, method: string, path: string, body?: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>;
   resolvePreviewUrl?: (sandboxId: string, port: number) => Promise<string | undefined> | string | undefined;
   onSandboxStop?: (ctx: ToolExecutionContext) => Promise<ToolExecutionResult>;
@@ -493,7 +522,10 @@ export class StandardToolRouter implements ToolRouter {
         if (!ctx.requestSandbox && this.opts.requestSandbox) {
           ctx.requestSandbox = (method, route, body) => this.opts.requestSandbox!(h.id, method, route, body);
         }
-      } catch {
+      } catch (error) {
+        if (this.opts.requiresRemoteSandbox?.(ctx.state)) {
+          return { output: null, error: `Sandbox unavailable: ${error instanceof Error ? error.message : String(error)}` };
+        }
         // Workspace tools can still use the local fallback daemon when no selected runtime is available.
       }
     }
@@ -566,6 +598,10 @@ export class StandardToolRouter implements ToolRouter {
       ? getActiveSandboxDaemon(ctx.sandboxHandleId)
       : undefined;
     if (!daemon) {
+      // A remote run whose transport is missing must not quietly continue on the host.
+      if (this.opts.requiresRemoteSandbox?.(ctx.state)) {
+        throw new Error("Sandbox unavailable: the remote sandbox is not attached");
+      }
       const key = JSON.stringify([
         ctx.tenantId,
         ctx.sessionId,
@@ -2047,6 +2083,23 @@ export class StandardToolRouter implements ToolRouter {
         parameters: { type: "object", properties: {} },
         execute: async (_input, ctx) => {
           return { output: { todos: ctx.state.todos } };
+        },
+      },
+
+      {
+        name: "unfold_attempt",
+        description:
+          "Reads the full output of an earlier failed verification attempt listed under Prior Attempts. Example: {\"attempt_id\": \"attempt-1\"}",
+        readOnly: true,
+        idempotent: true,
+        parameters: {
+          type: "object",
+          required: ["attempt_id"],
+          properties: { attempt_id: { type: "string" } },
+        },
+        execute: async (input, ctx) => {
+          const found = unfoldAttempt(ctx.state.verifyFailures ?? [], String(input.attempt_id ?? ""));
+          return found ? { output: found } : { output: null, error: `Unknown attempt: ${String(input.attempt_id ?? "")}` };
         },
       },
 

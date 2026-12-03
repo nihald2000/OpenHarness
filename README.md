@@ -65,9 +65,9 @@ Muse Glimmer deployment is optional: normal operation works with `MODEL_API_KEY`
 - **Durable Resumable Agent Engine (`packages/core/src/agent`, `packages/core/src/infra`)**:
   - State machine (`planning | building | testing | fixing | reviewing | awaiting_permission | paused | completed | failed | cancelled | stuck`) executed by `DurableWorker` over `InProcessJobQueue` or SQL-backed `PostgresJobQueue`.
   - Local persistence (`LocalStateStore`) appends events to `events.jsonl` and writes snapshots via `atomicWriteFileSync` (with Windows `EPERM`/`EBUSY` retry). PostgreSQL persistence (`PostgresStateStore`, `PostgresJobQueue`) executes real parameterized SQL and fails closed unless `OPENHARNESS_POSTGRES=1` is enabled.
-  - Both state-store adapters expose tenant-scoped schedule-record operations; PostgreSQL creates the `schedules` table through migration `003_schedules.sql`. `/v1/schedules` is still backed by the in-process `ScheduleManager` pending persistence wiring.
+  - Both state-store adapters expose tenant-scoped schedule-record operations; PostgreSQL creates the `schedules` table through migration `003_schedules.sql`. `/v1/schedules` now persists through the active `StateStore`, so schedules survive a restart. See the frontier upgrade notes below for what still does not run.
 - **Model-Agnostic Provider Layer (`packages/core/src/provider`)**:
-  - Real `fetch` + `eventsource-parser` streaming SSE transport (`createHttpTransport`) for OpenAI-compatible `/chat/completions` and Anthropic `/messages` (`tool_use` content blocks), honoring `AbortSignal` cancellation and `Retry-After` headers.
+  - Real `fetch` + `eventsource-parser` streaming SSE transport (`createHttpTransport`) for OpenAI-compatible `/chat/completions`, the OpenAI Responses API (`/responses`), and Anthropic `/messages` (`tool_use` content blocks), honoring `AbortSignal` cancellation and `Retry-After` headers.
   - Built-in capability profiles (`ModelProfile`), missing tool-call ID synthesis, malformed JSON argument repair, pythonic/XML text tool-call fallback parsing, and JSON schema validation.
 - **MCP Client Manager (`packages/core/src/mcp/client.ts`)**:
   - Exports `McpClientManager` with in-process `filesystem`, `memory`, `sequential-thinking`, and `web-fetch` defaults; remote MCP servers can connect over HTTP, SSE, or stdio and discover tools through JSON-RPC `initialize` and `tools/list`.
@@ -84,6 +84,21 @@ Muse Glimmer deployment is optional: normal operation works with `MODEL_API_KEY`
   - Code mode is the default in the web app. Ask mode calls the configured model without provisioning a sandbox; Code mode uses the selected active runtime.
   - Chat attachments: use the composer `+` menu to select files or a folder, or drop files onto the composer. Uploads preserve folder paths, appear in the transcript, and are stored under tenant/session-scoped `dataDir/attachments`; each prompt accepts up to 100 files and 20 MB total, each file is limited to 20 MB, and each session stores up to 100 MB. Text and common images are passed as untrusted model context, PDFs are sent to Anthropic Messages models, and Code mode copies attached file bytes into the sandbox under `attachments/<group>/` for the agent to inspect. Protected credential paths such as `.env`, `.git`, and `.ssh` are rejected. Upload records are removed when the session is deleted.
 
+## Frontier upgrade notes
+
+Most of this was built from `openharness-frontier-upgrade-kit.zip`, adapted to this codebase rather than copied. None of it has been run against the real OpenAI, OpenRouter, Anthropic or Modal services; the tests use local mocks and stubs.
+
+- **Prompt caching and context folding** (`packages/core/src/provider/prompt-cache.ts`, `packages/core/src/context/folding.ts`). Anthropic requests get up to four cache breakpoints, a stable tool order, and a volatile tail. `prompt_cache_key` is sent only to `api.openai.com`. Failed attempts can be folded into a summary and expanded again with `unfold_attempt`. `OH_ANTHROPIC_CACHE_TTL=1h` selects the longer Anthropic cache lifetime. Clearing old tool results still rewrites history, which lowers the cache hit rate on long runs. `TaskLocalSkillBuffer` exists but nothing feeds it yet.
+- **Lazy sandbox boot.** A remote sandbox now starts when a tool first needs it, not when the run starts. A Modal boot failure therefore shows up at the first tool call. `OH_SANDBOX_BOOT=eager` restores the old behaviour, and `OH_MODAL_ISOLATION=per-run` uses one Modal sandbox per run instead of the pinned hub.
+- **Persistent schedules.** `ScheduleManager` stores schedules through the `StateStore`, tenant-scoped, with the webhook secret encrypted at rest. Triggering a schedule (`POST /v1/schedules/:id/trigger`, and the GitHub issue workflow) now starts a real run (it did nothing before, and a schedule locked after one trigger), so it spends model tokens. Cron expressions are stored but still never fire: there is no tick loop. Nothing checks the stored `webhookSecret` against an incoming request, and `GET` still echoes it. The concurrency guard is per process. Runs started by a schedule keep their `taintSources`.
+- **Sign in with ChatGPT** (local, single user only). `npm run chatgpt-auth login|status|logout` runs an OAuth PKCE flow on a loopback port and stores tokens in `~/.config/openharness/chatgpt-auth.json` (mode 0600; override with `OH_CHATGPT_AUTH_FILE`). Models appear as `chatgpt/<slug>` and use the Responses API. It is refused in hosted mode, with OIDC enabled, on a non-loopback server, and for any tenant other than the service tenant. Shell commands on the `local` runtime run as the server's user and can read that file.
+- **Connect OpenRouter.** Settings has a "Connect OpenRouter" button (`POST /v1/auth/openrouter/start` and `/exchange`). The key is stored encrypted as the account's private `openrouter` provider and is never returned to the browser. Hosted deployments need `OPENHARNESS_SECRET_KEY`. Private providers are now called with their real model name; before, the internal `guest_...` alias was sent upstream.
+- **Responses API wire.** The API-key `gpt-5` profile, which used to answer "not implemented", now works through `openai-responses`.
+- **Redis event bus.** `RedisEventBus` does real pub/sub with instance de-duplication and is covered by `tests/multi-node-replay.test.ts` against real Postgres and Redis (it skips without `OH_TEST_DATABASE_URL` and `OH_TEST_REDIS_URL`; the `distributed` CI job provides both). **The server does not use it.** In addition, Postgres mode is not wired at all: the server never creates a `pg.Pool` and never runs migrations, and `PostgresJobQueue` and `PostgresStateStore` share the `runs` table, so saving a run erases its queued job. Do not run distributed mode yet.
+- **`crates/openharness-sandboxd`** is an experimental, unwired Rust executor with Landlock confinement. It is not a replacement for `packages/sandboxd`; see its README.
+
+New environment variables: `OH_ANTHROPIC_CACHE_TTL`, `OH_SANDBOX_BOOT`, `OH_MODAL_ISOLATION`, `OH_CHATGPT_AUTH_FILE`, `OH_TEST_DATABASE_URL`, `OH_TEST_REDIS_URL`.
+
 ## Hosted Modal guest isolation
 
 The hosted deployment uses signed per-browser guest tenants and limits guests to one active run and 20 runs per day by default, with a global cap of two when deployed through `deploy/modal/web_server.py` (`OH_MAX_ACTIVE_RUNS`). The pinned Modal hub receives only a dedicated `OH_MODAL_SANDBOX_KEY`, runs each Linux session shell under a distinct non-root UID, and keeps session workspace/home/tmp directories private. Store the key in `openharness-sandbox-key`; never attach the `openharness-server` secret to the hub. Rotate the key by updating its dedicated secret and redeploying both Modal apps. Hub sessions still share a network namespace, and public preview ports are unauthenticated. See [Modal deployment and security details](deploy/modal/README.md).
@@ -99,6 +114,15 @@ npm run typecheck:server
 
 # Run the full test suite (Steps 1-10 + Phases A-L)
 npm test
+
+# Include the Postgres/Redis replay tests
+OH_TEST_DATABASE_URL=postgres://... OH_TEST_REDIS_URL=redis://... npm test
+
+# Experimental Rust executor
+cargo test --manifest-path crates/openharness-sandboxd/Cargo.toml
+
+# Sign in with ChatGPT (local use only)
+npm run chatgpt-auth login
 
 # Build the production Vite frontend bundle
 npm run build

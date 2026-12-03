@@ -325,6 +325,14 @@ export class PostgresStateStore implements StateStore {
     );
   }
 
+  async listAllSchedules(): Promise<Array<ScheduleRecord & { tenantId: string }>> {
+    const res = await this.pool.query("SELECT tenant_id, payload FROM schedules ORDER BY updated_at DESC");
+    return res.rows.map((row) => ({
+      ...((typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload) as ScheduleRecord),
+      tenantId: String(row.tenant_id),
+    }));
+  }
+
   async deleteSchedule(tenantId: string, id: string): Promise<void> {
     await this.pool.query(
       "DELETE FROM schedules WHERE tenant_id = $1 AND schedule_id = $2",

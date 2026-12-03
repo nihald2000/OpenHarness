@@ -11,3 +11,5 @@ export * from "./anthropic.ts";
 export * from "./bedrock.ts";
 
 export * from "./http-transport.ts";
+export * from "./openai-responses.ts";
+export * from "./prompt-cache.ts";

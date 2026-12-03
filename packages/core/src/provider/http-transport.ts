@@ -1,9 +1,12 @@
 import type { ModelProfile } from "./profiles.ts";
 import type { ProviderRequestWirePayload, RawProviderResponse } from "./adapter.ts";
+import { readResponsesStream, TERMINAL_ERROR_CODES, toResponsesRequest } from "./openai-responses.ts";
 
 export class ProviderHttpError extends Error {
   status: number;
   headers: Record<string, string>;
+  /** Set when the request must not be retried, whatever the status says. */
+  terminal?: boolean;
   constructor(status: number, message: string, headers: Record<string, string> = {}) {
     super(message);
     this.name = "ProviderHttpError";
@@ -12,7 +15,14 @@ export class ProviderHttpError extends Error {
   }
 }
 
-export type Endpoint = { baseUrl: string; apiKey?: string };
+export type Endpoint = {
+  baseUrl: string;
+  apiKey?: string;
+  /** Model name to send upstream, when it differs from the harness model ID. */
+  model?: string;
+  /** The credential is a ChatGPT plan token (Responses API only). */
+  subscription?: boolean;
+};
 export type ResolvedEndpoint = (profile: ModelProfile, model: string, tenantId?: string) => Promise<Endpoint>;
 export type TransportOpts = {
   idleTimeoutMs?: number;
@@ -55,6 +65,9 @@ export function createHttpTransport(resolve: ResolvedEndpoint) {
     }
     if (profile.wire === "anthropic") {
       return anthropic(ep, payload, opts);
+    }
+    if (profile.wire === "openai-responses") {
+      return openaiResponses(ep, payload, opts);
     }
     throw new ProviderHttpError(400, `wire "${profile.wire}" is not implemented`);
   };
@@ -111,13 +124,15 @@ async function postOnce(
     res.headers.forEach((v, k) => {
       hdrs[k] = v;
     });
-    throw new ProviderHttpError(res.status, `HTTP ${res.status}: ${text}`, hdrs);
+    const error = new ProviderHttpError(res.status, `HTTP ${res.status}: ${text}`, hdrs);
+    if (TERMINAL_ERROR_CODES.some((code) => text.includes(code))) error.terminal = true;
+    throw error;
   }
   return { res, touch, done: () => clearTimeout(timer) };
 }
 
 function isRetryablePostError(error: unknown): boolean {
-  if (error instanceof ProviderHttpError) return TRANSIENT_HTTP_STATUSES.has(error.status);
+  if (error instanceof ProviderHttpError) return !error.terminal && TRANSIENT_HTTP_STATUSES.has(error.status);
   let current: unknown = error;
   for (let depth = 0; current && depth < 5; depth++) {
     if (current instanceof Error) {
@@ -152,6 +167,14 @@ function delayBeforeRetry(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+export function isOpenAiHost(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname === "api.openai.com";
+  } catch {
+    return false;
+  }
+}
+
 async function* sse(res: Response, touch: () => void): AsyncGenerator<any> {
   const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
   let buf = "";
@@ -182,10 +205,14 @@ async function openaiChat(
   opts: TransportOpts
 ): Promise<RawProviderResponse> {
   const stream = payload.tools?.length ? profile.streamingToolCalls : true;
+  const { prompt_cache_key, ...rest } = payload;
   const body = {
-    ...payload,
+    ...rest,
+    ...(ep.model ? { model: ep.model } : {}),
     stream,
     ...(stream ? { stream_options: { include_usage: true } } : {}),
+    // Other OpenAI-compatible servers may reject unknown fields.
+    ...(prompt_cache_key && isOpenAiHost(ep.baseUrl) ? { prompt_cache_key } : {}),
   };
   const auth: Record<string, string> = ep.apiKey
     ? { authorization: `Bearer ${ep.apiKey}` }
@@ -249,6 +276,25 @@ async function openaiChat(
   }
 }
 
+async function openaiResponses(ep: Endpoint, payload: any, opts: TransportOpts): Promise<RawProviderResponse> {
+  const body = {
+    ...toResponsesRequest(payload, { model: ep.model, subscription: ep.subscription }),
+    ...(payload.prompt_cache_key && isOpenAiHost(ep.baseUrl) ? { prompt_cache_key: payload.prompt_cache_key } : {}),
+  };
+  const auth: Record<string, string> = ep.apiKey ? { authorization: `Bearer ${ep.apiKey}` } : {};
+  const { res, touch, done } = await post(`${ep.baseUrl.replace(/\/$/, "")}/responses`, auth, body, opts);
+  opts.onDelta?.({ activity: true });
+  try {
+    const result = await readResponsesStream(sse(res, touch), opts.onDelta);
+    if (result.ok) return result.response;
+    const error = new ProviderHttpError(result.status, result.message);
+    error.terminal = result.terminal;
+    throw error;
+  } finally {
+    done();
+  }
+}
+
 async function anthropic(
   ep: Endpoint,
   payload: any,
@@ -261,19 +307,20 @@ async function anthropic(
   const { res, touch, done } = await post(
     `${ep.baseUrl.replace(/\/$/, "")}/messages`,
     headers,
-    { ...payload, stream: true },
+    { ...payload, ...(ep.model ? { model: ep.model } : {}), stream: true },
     opts
   );
   try {
     let text = "";
     let thinking = "";
-    const usage = { input: 0, output: 0, cache_read_input_tokens: 0 };
+    const usage = { input: 0, output: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
     const tools = new Map<number, { id: string; name: string; json: string }>();
     for await (const ev of sse(res, touch)) {
       if (ev.type === "message_start") {
         opts.onDelta?.({ activity: true });
         usage.input = ev.message?.usage?.input_tokens ?? 0;
         usage.cache_read_input_tokens = ev.message?.usage?.cache_read_input_tokens ?? 0;
+        usage.cache_creation_input_tokens = ev.message?.usage?.cache_creation_input_tokens ?? 0;
       } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
         tools.set(ev.index, {
           id: ev.content_block.id,

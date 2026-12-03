@@ -10,6 +10,21 @@
 - [x] Pass typecheck, the full test suite, production build, Python syntax, and worker syntax checks.
 - [ ] Build the Modal image and verify live PostgreSQL/Redis readiness and browser WebSocket/takeover against the deployed hub before claiming deployment verification.
 
+## Frontier upgrade (prompt caching, folding, lazy sandbox, schedules, sign-in) — implemented and locally verified, with gaps
+- [x] Prompt-cache breakpoints, stable tool ordering, `prompt_cache_key` for OpenAI only, cache metrics, and attempt folding with `unfold_attempt` (`tests/prompt-cache-folding.test.ts`).
+- [x] Lazy sandbox boot with `OH_SANDBOX_BOOT=eager` and `OH_MODAL_ISOLATION=per-run` escape hatches (`tests/lazy-sandbox.test.ts`).
+- [x] Durable, tenant-scoped `ScheduleManager` over `StateStore`; triggers start real runs and tainted runs stay tainted (`tests/schedule-persistence.test.ts`).
+- [x] `RedisEventBus` with real pub/sub, and Postgres + Redis replay coverage for the components (`tests/multi-node-replay.test.ts`, CI `distributed` job).
+- [x] OpenAI Responses wire, ChatGPT sign-in for local single-user use, and one-click OpenRouter connect, including a browser run of the connect flow with OpenRouter stubbed (`tests/chatgpt-signin.test.ts`, `tests/openrouter-connect.test.ts`, `tests/guest-provider-settings.test.ts`).
+- [x] Private tenant providers are called with their real model name (previously the internal alias was sent upstream).
+- [x] `crates/openharness-sandboxd`: experimental Landlock executor with its own tests and CI job. Unwired by design.
+- [x] `npm run typecheck`, `npm run build:web`, and the full suite pass except the pre-existing `pinned hub backgrounds foreground dev servers...` failure, which also fails on the untouched checkout.
+- [ ] Wire a real `pg.Pool`, run migrations, give the job queue its own table, and use `RedisEventBus` in `OpenHarnessServer`; add an end-to-end two-node replay test. Do not claim distributed readiness before this.
+- [ ] Schedule tick loop for cron expressions, webhook signature verification, stop echoing `webhookSecret` from `GET`, and a distributed concurrency guard.
+- [ ] Verify against the real OpenAI (Responses API and ChatGPT plan), OpenRouter, Anthropic (cache hit rates) and Modal (lazy boot) services.
+- [ ] Feed `TaskLocalSkillBuffer` from a lesson writer/selector; add `session_get_events`; stop rewriting history when clearing old tool results so caching holds on long runs.
+- [ ] Check whether Landlock works inside Modal sandboxes before considering the Rust executor there; port the file, session, process and checkpoint APIs before it could replace `packages/sandboxd`.
+
 ## Guest-owned provider settings — implemented and locally verified
 - [x] Add guest-visible model selection and personal OpenAI-compatible provider settings without exposing admin settings or server-wide secrets.
 - [x] Encrypt guest API keys with the configured `OPENHARNESS_SECRET_KEY`; persist them through tenant-keyed Local/Postgres state-store operations and expose only `hasApiKey` metadata.

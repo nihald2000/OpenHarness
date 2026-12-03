@@ -11,3 +11,6 @@ dist/
 .vercel
 __pycache__/
 *.pyc
+
+# Rust crates
+crates/*/target/

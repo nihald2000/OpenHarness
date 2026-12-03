@@ -23,6 +23,7 @@ import {
   selectCls,
   useSettings,
 } from "./controls";
+import { OpenRouterConnect } from "./openrouter-connect";
 
 const ID_RE = /^[a-zA-Z0-9-_]+$/;
 
@@ -233,6 +234,8 @@ export function ProvidersSection() {
         title="Models & providers"
         description="Configure model providers, API endpoints, credentials, and context windows."
       />
+
+      <OpenRouterConnect />
 
       <Card
         title="Providers"

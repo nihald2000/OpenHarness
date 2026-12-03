@@ -13,6 +13,7 @@ import type {
   RunState,
 } from "../agent/deps.ts";
 import { resolveModelProfile } from "../provider/profiles.ts";
+import { renderAttemptDigests } from "./folding.ts";
 
 export const OVERFLOW_SHRINK_RATIOS: readonly number[] = [0.85, 0.7, 0.5, 0.35] as const;
 
@@ -158,6 +159,7 @@ export class LayeredContextManager implements ContextManager {
 
   /**
    * Builds a byte-identical, deterministic system prompt prefix across turns (§7 E.1, E.8).
+   * Anything that changes between turns belongs in `buildVolatileContext`.
    */
   buildStableSystemPrompt(state: RunState, touchedPaths: string[] = []): string {
     const sections: string[] = [
@@ -177,6 +179,13 @@ export class LayeredContextManager implements ContextManager {
       }
     }
 
+    return sections.join("\n\n");
+  }
+
+  /** Per-turn context, sent after the cached prefix. */
+  buildVolatileContext(state: RunState): string {
+    const sections: string[] = [];
+    const skipHostWorkspaceScan = this.cfg.disableHostWorkspaceScan || state.runtime === "modal";
     const includeOutline = state.iteration === 0 || state.workspaceOutlinePending === true;
     if (includeOutline && !skipHostWorkspaceScan && this.cfg.workspaceRoot && fs.existsSync(this.cfg.workspaceRoot)) {
       const outline = this.buildWorkspaceOutline(this.cfg.workspaceRoot, 80);
@@ -201,6 +210,11 @@ export class LayeredContextManager implements ContextManager {
 
     if (state.sandboxNotice) {
       sections.push("## Sandbox Notice\n" + state.sandboxNotice);
+    }
+
+    const attempts = renderAttemptDigests(state.verifyFailures ?? []);
+    if (attempts) {
+      sections.push(attempts);
     }
 
     return sections.join("\n\n");
@@ -747,10 +761,13 @@ export class LayeredContextManager implements ContextManager {
     }
 
     const systemPrompt = this.buildStableSystemPrompt(state, touchedPaths);
+    const volatileContext = this.buildVolatileContext(state);
+    // Token estimates cover everything sent ahead of the transcript.
+    const promptForEstimate = volatileContext ? `${systemPrompt}\n\n${volatileContext}` : systemPrompt;
 
     // Layer 2: Clear old tool outputs first (cheapest defense)
     let workingMessages = this.clearOldToolResults(rawMessages, this.cfg.workspaceRoot);
-    let estimatedTokens = this.estimateTranscriptTokens(systemPrompt, workingMessages);
+    let estimatedTokens = this.estimateTranscriptTokens(promptForEstimate, workingMessages);
 
     // Background precomputation when usage passes 85% of trigger (§7 E.4)
     const rawPrecompute = Math.floor(triggerTokens * (effCfg.precomputeThresholdRatio ?? 0.85));
@@ -826,7 +843,7 @@ export class LayeredContextManager implements ContextManager {
         workingMessages = [...pinned, summaryMsg, ...tail];
         compacted = true;
         state.compactionStreak += 1;
-        estimatedTokens = this.estimateTranscriptTokens(systemPrompt, workingMessages);
+        estimatedTokens = this.estimateTranscriptTokens(promptForEstimate, workingMessages);
 
         events.push({
           type: "message.updated",
@@ -849,7 +866,7 @@ export class LayeredContextManager implements ContextManager {
         state,
         workingMessages,
         triggerTokens,
-        systemPrompt
+        promptForEstimate
       );
       workingMessages = resetRes.messages;
       estimatedTokens = resetRes.tokensAfter;
@@ -887,11 +904,12 @@ export class LayeredContextManager implements ContextManager {
         parts: [recitationPart],
       };
       workingMessages = [...workingMessages, recitationMsg];
-      estimatedTokens = this.estimateTranscriptTokens(systemPrompt, workingMessages);
+      estimatedTokens = this.estimateTranscriptTokens(promptForEstimate, workingMessages);
     }
 
     return {
       systemPrompt,
+      volatileContext: volatileContext || undefined,
       messages: workingMessages,
       estimatedTokens,
       compacted,

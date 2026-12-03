@@ -99,11 +99,11 @@ test("workspace outline is included initially and after file changes, then omitt
   fs.writeFileSync(path.join(root, "index.ts"), "export {};");
   const manager = new LayeredContextManager({ workspaceRoot: root });
   const state = createInitialRunState({ runId: "outline", sessionId: "outline", mode: "task" });
-  assert.match(manager.buildStableSystemPrompt(state), /## Workspace Outline/);
+  assert.match(manager.buildVolatileContext(state), /## Workspace Outline/);
   state.iteration = 1;
-  assert.doesNotMatch(manager.buildStableSystemPrompt(state), /## Workspace Outline/);
+  assert.doesNotMatch(manager.buildVolatileContext(state), /## Workspace Outline/);
   state.workspaceOutlinePending = true;
-  assert.match(manager.buildStableSystemPrompt(state), /## Workspace Outline/);
+  assert.match(manager.buildVolatileContext(state), /## Workspace Outline/);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
