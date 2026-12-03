@@ -18,9 +18,13 @@
 - [x] OpenAI Responses wire, ChatGPT sign-in for local single-user use, and one-click OpenRouter connect, including a browser run of the connect flow with OpenRouter stubbed (`tests/chatgpt-signin.test.ts`, `tests/openrouter-connect.test.ts`, `tests/guest-provider-settings.test.ts`).
 - [x] Private tenant providers are called with their real model name (previously the internal alias was sent upstream).
 - [x] `crates/openharness-sandboxd`: experimental Landlock executor with its own tests and CI job. Unwired by design.
-- [x] `npm run typecheck`, `npm run build:web`, and the full suite pass except the pre-existing `pinned hub backgrounds foreground dev servers...` failure, which also fails on the untouched checkout.
-- [ ] Wire a real `pg.Pool`, run migrations, give the job queue its own table, and use `RedisEventBus` in `OpenHarnessServer`; add an end-to-end two-node replay test. Do not claim distributed readiness before this.
-- [ ] Schedule tick loop for cron expressions, webhook signature verification, stop echoing `webhookSecret` from `GET`, and a distributed concurrency guard.
+- [x] Cron tick loop (UTC, 30 s, stale slots skipped), HMAC-verified `POST /v1/schedules/:id/webhook` with timestamp window and replay rejection, and a write-only `webhookSecret` (`tests/schedule-cron.test.ts`, `tests/schedule-cron-webhook.test.ts`).
+- [x] SSE and the replay gateway fill missing lower sequence numbers from the store when the bus is distributed (`tests/sse-ordering.test.ts`).
+- [x] Postgres and Redis wired into `OpenHarnessServer` (opt-in via `OPENHARNESS_POSTGRES=1` / `OPENHARNESS_REDIS=1`): shared `pg.Pool`, advisory-locked migrations, a separate `run_jobs` table with an atomic claim, and `RedisEventBus`; two real server nodes tested against real Postgres and Redis (`tests/postgres-server.test.ts`, CI `distributed` job).
+- [x] The pinned-hub test no longer assumes mode 0700 on the session directory when the hub runs as root (it checks the workspace directory inside it).
+- [x] `npm run typecheck`, `npm run build:web`, and the full suite pass locally, with Postgres and Redis available.
+- [ ] A store-level compare-and-set for schedule slots and webhook replays so more than one node can run the tick; until then the tick runs on one node.
+- [ ] Move attachment bytes to a shared object store; run the two-node setup on managed Postgres/Redis, with failover and under load, before claiming distributed readiness.
 - [ ] Verify against the real OpenAI (Responses API and ChatGPT plan), OpenRouter, Anthropic (cache hit rates) and Modal (lazy boot) services.
 - [ ] Feed `TaskLocalSkillBuffer` from a lesson writer/selector; add `session_get_events`; stop rewriting history when clearing old tool results so caching holds on long runs.
 - [ ] Check whether Landlock works inside Modal sandboxes before considering the Rust executor there; port the file, session, process and checkpoint APIs before it could replace `packages/sandboxd`.

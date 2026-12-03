@@ -53,7 +53,7 @@ export class PostgresJobQueue implements JobQueue {
       updatedAt: now,
     };
     await this.pool.query(
-      `INSERT INTO runs (run_id, session_id, tenant_id, phase, mode, iteration, fence_token, lease_owner, lease_expires_at, payload, created_at, updated_at)
+      `INSERT INTO run_jobs (run_id, session_id, tenant_id, phase, mode, iteration, fence_token, lease_owner, lease_expires_at, payload, created_at, updated_at)
        VALUES ($1, $2, $3, $4, $5, 0, 1, NULL, NULL, $6, $7, $8)`,
       [
         record.runId,
@@ -72,27 +72,36 @@ export class PostgresJobQueue implements JobQueue {
   async claim(workerId: string, leaseMs = 30_000): Promise<JobRecord | null> {
     const now = Date.now();
     await this.reapExpiredLeases(now);
-    const res = await this.pool.query(
-      `SELECT payload, fence_token FROM runs
-       WHERE phase = 'queued'
-       ORDER BY updated_at ASC
-       FOR UPDATE SKIP LOCKED
-       LIMIT 1`
-    );
-    if (res.rows.length === 0) return null;
-    const rec = (typeof res.rows[0].payload === "string"
-      ? JSON.parse(res.rows[0].payload)
-      : res.rows[0].payload) as JobRecord;
-    rec.status = "claimed";
-    rec.workerId = workerId;
-    rec.fenceToken = Number(res.rows[0].fence_token ?? rec.fenceToken) + 1;
-    rec.leaseExpiresAt = now + leaseMs;
-    rec.updatedAt = now;
-    await this.pool.query(
-      `UPDATE runs SET phase = 'claimed', fence_token = $1, lease_owner = $2, lease_expires_at = $3, payload = $4, updated_at = $5 WHERE run_id = $6`,
-      [rec.fenceToken, workerId, rec.leaseExpiresAt, JSON.stringify(rec), now, rec.runId]
-    );
-    return rec;
+    // Each statement runs on its own connection without a transaction, so a row lock would be released before the
+    // update. Instead the update itself only succeeds while the row is still queued at the fence token we read, so
+    // two workers racing for one job cannot both win; the loser moves on to the next queued job.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      // A lost race leaves that row no longer queued, so the next pass reads the next job.
+      const res = await this.pool.query(
+        `SELECT payload, fence_token FROM run_jobs
+         WHERE phase = 'queued'
+         ORDER BY updated_at ASC
+         LIMIT 1`
+      );
+      if (res.rows.length === 0) return null;
+      const rec = (typeof res.rows[0].payload === "string"
+        ? JSON.parse(res.rows[0].payload)
+        : res.rows[0].payload) as JobRecord;
+      const readToken = Number(res.rows[0].fence_token ?? rec.fenceToken);
+      rec.status = "claimed";
+      rec.workerId = workerId;
+      rec.fenceToken = readToken + 1;
+      rec.leaseExpiresAt = now + leaseMs;
+      rec.updatedAt = now;
+      const won = await this.pool.query(
+        `UPDATE run_jobs SET phase = 'claimed', fence_token = $1, lease_owner = $2, lease_expires_at = $3, payload = $4, updated_at = $5
+         WHERE run_id = $6 AND phase = 'queued' AND fence_token = $7
+         RETURNING run_id`,
+        [rec.fenceToken, workerId, rec.leaseExpiresAt, JSON.stringify(rec), now, rec.runId, readToken]
+      );
+      if (won.rows.length > 0) return rec;
+    }
+    return null;
   }
 
   async heartbeat(jobId: string, workerId: string, fenceToken: number, leaseMs = 30_000): Promise<boolean> {
@@ -104,7 +113,7 @@ export class PostgresJobQueue implements JobQueue {
     job.leaseExpiresAt = now + leaseMs;
     job.updatedAt = now;
     await this.pool.query(
-      `UPDATE runs SET lease_expires_at = $1, payload = $2, updated_at = $3 WHERE run_id = $4 AND fence_token = $5`,
+      `UPDATE run_jobs SET lease_expires_at = $1, payload = $2, updated_at = $3 WHERE run_id = $4 AND fence_token = $5`,
       [job.leaseExpiresAt, JSON.stringify(job), now, job.runId, fenceToken]
     );
     return true;
@@ -123,7 +132,7 @@ export class PostgresJobQueue implements JobQueue {
     job.checkpoint = checkpoint;
     job.updatedAt = Date.now();
     await this.pool.query(
-      `UPDATE runs SET payload = $1, updated_at = $2 WHERE run_id = $3 AND fence_token = $4`,
+      `UPDATE run_jobs SET payload = $1, updated_at = $2 WHERE run_id = $3 AND fence_token = $4`,
       [JSON.stringify(job), job.updatedAt, job.runId, fenceToken]
     );
     return true;
@@ -146,7 +155,7 @@ export class PostgresJobQueue implements JobQueue {
       updatedAt: now,
     };
     const res = await this.pool.query(
-      `UPDATE runs SET phase = 'claimed', fence_token = $1, lease_owner = $2,
+      `UPDATE run_jobs SET phase = 'claimed', fence_token = $1, lease_owner = $2,
        lease_expires_at = $3, payload = $4, updated_at = $5
        WHERE run_id = $6 AND tenant_id = $7 AND phase = 'queued' AND fence_token = $8
        RETURNING run_id`,
@@ -169,7 +178,7 @@ export class PostgresJobQueue implements JobQueue {
     job.leaseExpiresAt = null;
     job.updatedAt = Date.now();
     await this.pool.query(
-      `UPDATE runs SET phase = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
+      `UPDATE run_jobs SET phase = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
       [waitStatus, JSON.stringify(job), job.updatedAt, job.runId]
     );
     return true;
@@ -185,7 +194,7 @@ export class PostgresJobQueue implements JobQueue {
     job.leaseExpiresAt = null;
     job.updatedAt = Date.now();
     const res = await this.pool.query(
-      `UPDATE runs SET phase = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3
+      `UPDATE run_jobs SET phase = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3
        WHERE run_id = $4 AND tenant_id = $5 AND fence_token = $6`,
       [job.status, JSON.stringify(job), job.updatedAt, job.runId, job.tenantId, fenceToken]
     );
@@ -200,7 +209,7 @@ export class PostgresJobQueue implements JobQueue {
     job.resumeAt = null;
     job.updatedAt = Date.now();
     const res = await this.pool.query(
-      `UPDATE runs SET phase = 'queued', payload = $1, updated_at = $2 WHERE run_id = $3 AND tenant_id = $4 AND phase IN ('waiting', 'paused')`,
+      `UPDATE run_jobs SET phase = 'queued', payload = $1, updated_at = $2 WHERE run_id = $3 AND tenant_id = $4 AND phase IN ('waiting', 'paused')`,
       [JSON.stringify(job), job.updatedAt, job.runId, job.tenantId]
     );
     return (res.rowCount ?? res.rows.length) > 0;
@@ -215,7 +224,7 @@ export class PostgresJobQueue implements JobQueue {
     job.fenceToken += 1;
     job.updatedAt = Date.now();
     await this.pool.query(
-      `UPDATE runs SET phase = 'queued', fence_token = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
+      `UPDATE run_jobs SET phase = 'queued', fence_token = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
       [job.fenceToken, JSON.stringify(job), job.updatedAt, job.runId]
     );
     return job;
@@ -229,7 +238,7 @@ export class PostgresJobQueue implements JobQueue {
     job.leaseExpiresAt = null;
     job.updatedAt = Date.now();
     await this.pool.query(
-      `UPDATE runs SET phase = 'completed', lease_owner = NULL, lease_expires_at = NULL, payload = $1, updated_at = $2 WHERE run_id = $3`,
+      `UPDATE run_jobs SET phase = 'completed', lease_owner = NULL, lease_expires_at = NULL, payload = $1, updated_at = $2 WHERE run_id = $3`,
       [JSON.stringify(job), job.updatedAt, job.runId]
     );
     return true;
@@ -244,7 +253,7 @@ export class PostgresJobQueue implements JobQueue {
     job.leaseExpiresAt = null;
     job.updatedAt = Date.now();
     await this.pool.query(
-      `UPDATE runs SET phase = 'failed', lease_owner = NULL, lease_expires_at = NULL, payload = $1, updated_at = $2 WHERE run_id = $3`,
+      `UPDATE run_jobs SET phase = 'failed', lease_owner = NULL, lease_expires_at = NULL, payload = $1, updated_at = $2 WHERE run_id = $3`,
       [JSON.stringify(job), job.updatedAt, job.runId]
     );
     return true;
@@ -259,7 +268,7 @@ export class PostgresJobQueue implements JobQueue {
     job.fenceToken += 1;
     job.updatedAt = Date.now();
     const res = await this.pool.query(
-      `UPDATE runs SET phase = 'cancelled', fence_token = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
+      `UPDATE run_jobs SET phase = 'cancelled', fence_token = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
       [job.fenceToken, JSON.stringify(job), job.updatedAt, job.runId]
     );
     return (res.rowCount ?? res.rows.length) > 0;
@@ -267,7 +276,7 @@ export class PostgresJobQueue implements JobQueue {
 
   async reapExpiredLeases(now = Date.now()): Promise<string[]> {
     const res = await this.pool.query(
-      `SELECT payload FROM runs WHERE phase = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1`,
+      `SELECT payload FROM run_jobs WHERE phase = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1`,
       [now]
     );
     const reaped: string[] = [];
@@ -279,7 +288,7 @@ export class PostgresJobQueue implements JobQueue {
       job.fenceToken += 1;
       job.updatedAt = now;
       await this.pool.query(
-        `UPDATE runs SET phase = 'queued', fence_token = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
+        `UPDATE run_jobs SET phase = 'queued', fence_token = $1, lease_owner = NULL, lease_expires_at = NULL, payload = $2, updated_at = $3 WHERE run_id = $4`,
         [job.fenceToken, JSON.stringify(job), now, job.runId]
       );
       reaped.push(job.id);
@@ -289,7 +298,7 @@ export class PostgresJobQueue implements JobQueue {
 
   async getJob(jobId: string): Promise<JobRecord | null> {
     const res = await this.pool.query(
-      `SELECT payload FROM runs WHERE payload->>'id' = $1 OR run_id = $1 LIMIT 1`,
+      `SELECT payload FROM run_jobs WHERE payload->>'id' = $1 OR run_id = $1 LIMIT 1`,
       [jobId]
     );
     if (res.rows.length === 0) return null;
@@ -299,13 +308,13 @@ export class PostgresJobQueue implements JobQueue {
   }
 
   async getJobByRunId(runId: string): Promise<JobRecord | null> {
-    const res = await this.pool.query("SELECT payload FROM runs WHERE run_id = $1", [runId]);
+    const res = await this.pool.query("SELECT payload FROM run_jobs WHERE run_id = $1", [runId]);
     if (!res.rows.length) return null;
     return (typeof res.rows[0].payload === "string" ? JSON.parse(res.rows[0].payload) : res.rows[0].payload) as JobRecord;
   }
 
   async listJobs(filter?: { tenantId?: string; sessionId?: string; status?: JobStatus }): Promise<JobRecord[]> {
-    const res = await this.pool.query(`SELECT payload FROM runs ORDER BY created_at DESC`);
+    const res = await this.pool.query(`SELECT payload FROM run_jobs ORDER BY created_at DESC`);
     return res.rows
       .map((r) => (typeof r.payload === "string" ? JSON.parse(r.payload) : r.payload) as JobRecord)
       .filter((j) => {

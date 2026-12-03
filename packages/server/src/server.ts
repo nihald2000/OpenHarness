@@ -17,6 +17,7 @@ import { spawnSync } from "node:child_process";
 import { runSubagent } from "./subagents.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import http from "node:http";
 import path from "node:path";
 import type {
@@ -39,6 +40,10 @@ import {
   FileSandboxRecordStore,
   getActiveSandboxDaemon,
   InProcessEventBus,
+  type EventBus,
+  type SqlQueryable,
+  RedisEventBus,
+  runPostgresMigrations,
   LayeredContextManager,
   LocalSandboxProvider,
   LocalStateStore,
@@ -129,6 +134,8 @@ export interface OpenHarnessServerConfig {
   workspaceRoot?: string;
   isolateSessions?: boolean;
   databaseUrl?: string;
+  /** Enables the Redis event bus (also needs OPENHARNESS_REDIS=1 and a database). Defaults to REDIS_URL. */
+  redisUrl?: string;
   serverToken?: string;
   adminToken?: string;
   oidc?: OidcConfig;
@@ -288,7 +295,15 @@ export class OpenHarnessServer {
   readonly config: OpenHarnessServerConfig;
   readonly hostedIsolation: boolean;
   readonly stateStore: StateStore;
-  readonly eventBus: InProcessEventBus;
+  readonly eventBus: EventBus;
+  private pgPool?: {
+    end(): Promise<void>;
+    query: SqlQueryable["query"];
+    connect(): Promise<SqlQueryable & { release(): void }>;
+    on(event: string, cb: (err: Error) => void): unknown;
+  };
+  private redisBus?: RedisEventBus;
+  private initPromise?: Promise<void>;
   readonly jobQueue: JobQueue;
   readonly worker: DurableWorker;
   readonly runStateMachine: RunStateMachine;
@@ -320,6 +335,9 @@ export class OpenHarnessServer {
   readonly log = {
     info: (msg: string) => {
       if (process.env.NODE_ENV !== "test") console.log(this.redactLog(msg));
+    },
+    warn: (msg: string) => {
+      if (process.env.NODE_ENV !== "test") console.warn(this.redactLog(msg));
     },
     error: (meta: unknown, msg: string) => {
       if (process.env.NODE_ENV !== "test") {
@@ -758,11 +776,32 @@ export class OpenHarnessServer {
       process.env.DATABASE_URL ??
       process.env.OPENHARNESS_DATABASE_URL;
 
-    this.stateStore = dbUrl
-      ? new PostgresStateStore({ connectionString: dbUrl })
-      : new LocalStateStore({ dataDir });
-    this.eventBus = new InProcessEventBus();
-    this.jobQueue = createJobQueue({ databaseUrl: dbUrl, dataDir });
+    if (dbUrl) {
+      if (process.env.OPENHARNESS_POSTGRES !== "1") {
+        throw new Error("DATABASE_URL is set but OPENHARNESS_POSTGRES=1 is not enabled; refusing to start.");
+      }
+      const { Pool } = createRequire(import.meta.url)("pg");
+      const pool = new Pool({ connectionString: dbUrl, max: Number(process.env.OPENHARNESS_PG_POOL_MAX ?? 10) });
+      // An idle client can fail (the database restarts, say). Log it; the pool replaces the client.
+      pool.on("error", (err: Error) => this.log.warn(`Postgres pool error: ${err.message}`));
+      this.pgPool = pool;
+      this.stateStore = new PostgresStateStore({ connectionString: dbUrl, pool });
+      this.jobQueue = createJobQueue({ databaseUrl: dbUrl, pool });
+    } else {
+      this.stateStore = new LocalStateStore({ dataDir });
+      this.jobQueue = createJobQueue({ dataDir });
+    }
+    const redisUrl = this.config.redisUrl ?? process.env.REDIS_URL ?? process.env.OPENHARNESS_REDIS_URL;
+    if (redisUrl && process.env.OPENHARNESS_REDIS === "1") {
+      if (!dbUrl) {
+        // Event sequence numbers come from the store; per-process files cannot be shared between nodes.
+        throw new Error("Redis event distribution needs a shared database: set DATABASE_URL as well as REDIS_URL.");
+      }
+      this.redisBus = new RedisEventBus({ redisUrl, channel: process.env.OPENHARNESS_REDIS_CHANNEL, onError: (err) => this.log.warn(`Redis event bus: ${err.message}`) });
+      this.eventBus = this.redisBus;
+    } else {
+      this.eventBus = new InProcessEventBus();
+    }
     this.secretStore = new EncryptedSecretStore({ dataDir });
     this.attachments = new AttachmentStore(dataDir);
     this.checkpointManager = new SessionCheckpointManager(this.stateStore);
@@ -1563,7 +1602,30 @@ export class OpenHarnessServer {
     return out;
   }
 
+  /**
+   * Prepares shared infrastructure: Postgres migrations (under an advisory lock, so nodes starting together take
+   * turns) and the Redis subscription. Safe to call more than once; `start()` calls it.
+   */
+  init(): Promise<void> {
+    this.initPromise ??= (async () => {
+      const pool = this.pgPool;
+      if (pool) {
+        const client = await pool.connect();
+        try {
+          await client.query("SELECT pg_advisory_lock($1)", [7_021_000_001]);
+          await runPostgresMigrations(client);
+        } finally {
+          await client.query("SELECT pg_advisory_unlock($1)", [7_021_000_001]).catch(() => undefined);
+          client.release();
+        }
+      }
+      await this.redisBus?.ready();
+    })();
+    return this.initPromise;
+  }
+
   async start(): Promise<void> {
+    await this.init();
     if (!this.config.adminToken && !process.env.OPENHARNESS_ADMIN_TOKEN && this.config.loopback !== false) {
       const dataDir = this.config.dataDir ?? ".openharness";
       fs.mkdirSync(dataDir, { recursive: true });
@@ -1654,6 +1716,8 @@ export class OpenHarnessServer {
     this.activeSandboxes.clear();
     await this.mcpManager.close();
     (this.stateStore as { close?: () => void }).close?.();
+    await this.redisBus?.close();
+    await this.pgPool?.end();
   }
 
   getAdminTokenPath(): string | undefined {

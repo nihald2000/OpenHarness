@@ -11,12 +11,14 @@
 
 ## Frontier upgrade
 - [x] Prompt caching, context folding, lazy sandbox boot, persistent schedules, Redis event bus (component level), Responses wire, ChatGPT sign-in, OpenRouter connect, experimental Rust executor.
-- [x] `npm run typecheck`, `npm run build:web`, focused tests for each item, and a Postgres/Redis replay run pass. Full suite: all pass except the pre-existing pinned-hub test.
-- [ ] Wire Postgres (`pg.Pool`, migrations, separate job table) and `RedisEventBus` into the server; add two-node replay coverage.
-- [ ] Cron tick loop, webhook verification, and a distributed concurrency guard for schedules; stop returning `webhookSecret` from `GET`.
+- [x] `npm run typecheck`, `npm run build:web`, and the full suite pass locally with Postgres and Redis available.
+- [x] Postgres and `RedisEventBus` wired into the server (opt-in), separate `run_jobs` table, atomic job claim, and a two-node test against real Postgres and Redis.
+- [x] Cron tick loop, HMAC-verified webhooks with replay protection, write-only `webhookSecret`, and in-order SSE across nodes.
+- [x] Pinned-hub test fixed (it assumed mode 0700 on a directory that is 0711 when the hub runs as root).
+- [ ] Store-level compare-and-set for schedule slots and webhook replays so the tick can run on more than one node.
+- [ ] Shared object storage for attachments; managed Postgres/Redis, failover and load testing.
 - [ ] Exercise real OpenAI, ChatGPT plan, OpenRouter, Anthropic and Modal paths; none were reachable from the build environment.
 - [ ] Wire `TaskLocalSkillBuffer`, add `session_get_events`, and make old-tool-result clearing cache-friendly.
-- [ ] Fix or retire the pre-existing failing test `pinned hub backgrounds foreground dev servers, rewrites preview navigation, and filters cache files` (expects 448, gets 457).
 - [ ] Decide whether the Rust executor grows into a `packages/sandboxd` replacement; confirm Landlock support under Modal first.
 
 ## Guest-owned provider settings
