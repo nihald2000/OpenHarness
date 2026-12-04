@@ -48,8 +48,11 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): LoadedSe
   }
   if (env.DATABASE_URL && env.OPENHARNESS_POSTGRES !== "1") {
     throw new Error(
-      "DATABASE_URL is set but postgres adapters are not enabled (see step 5)."
+      "DATABASE_URL is set but postgres adapters are not enabled. Set OPENHARNESS_POSTGRES=1 to run on Postgres (see docs/SCALING.md)."
     );
+  }
+  if ((env.REDIS_URL || env.OPENHARNESS_REDIS_URL) && env.OPENHARNESS_REDIS === "1" && !(env.DATABASE_URL || env.OPENHARNESS_DATABASE_URL)) {
+    throw new Error("OPENHARNESS_REDIS=1 needs DATABASE_URL: event sequence numbers must come from a shared database.");
   }
 
   return {

@@ -1,9 +1,9 @@
 import type { OpenHarnessEvent } from "@openharness/sdk";
-import type { EventEnvelope, InProcessEventBus, StateStore } from "@openharness/core";
+import type { EventBus, EventEnvelope, StateStore } from "@openharness/core";
 
 export class RunEventEmitter {
   private readonly stateStore: StateStore;
-  private readonly eventBus: InProcessEventBus;
+  private readonly eventBus: EventBus;
   private readonly deltaBuffers = new Map<
     string,
     {
@@ -19,7 +19,7 @@ export class RunEventEmitter {
 
   constructor(opts: {
     stateStore: StateStore;
-    eventBus: InProcessEventBus;
+    eventBus: EventBus;
     batchWindowMs?: number;
   }) {
     this.stateStore = opts.stateStore;

@@ -49,6 +49,7 @@ export interface DurableRunRecord extends RunRecord {
   runtime?: string;
   clientTurnId?: string;
   attachmentIds?: string[];
+  taintSources?: string[];
   snapshot: FrozenRunSnapshot;
   pendingQuestion?: QuestionRequest | null;
   questionsAsked: number;
@@ -70,6 +71,8 @@ export interface CreateRunInput {
   mode?: RunMode;
   clientTurnId?: string;
   attachmentIds?: string[];
+  /** Set when the prompt carries untrusted content, so the run starts tainted. */
+  taintSources?: string[];
   tools?: string[];
   limits?: Partial<FrozenRunSnapshot["limits"]>;
 }

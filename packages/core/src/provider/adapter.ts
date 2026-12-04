@@ -15,6 +15,16 @@ import {
   synthesizeToolCallId,
 } from "./toolcall.ts";
 import { toWireMessages } from "./wire-messages.ts";
+import {
+  appendVolatileTail,
+  buildPromptCacheKey,
+  cacheControlFor,
+  computeCacheHitRate,
+  DEFAULT_MIN_HIT_RATE,
+  isEphemeralMessage,
+  markBreakpoint,
+  prefixFingerprint,
+} from "./prompt-cache.ts";
 
 export interface ProviderRequestWirePayload {
   model: string;
@@ -25,6 +35,8 @@ export interface ProviderRequestWirePayload {
   messages?: Array<Record<string, unknown>>;
   system?: unknown;
   tools?: Array<Record<string, unknown>>;
+  /** OpenAI routing hint; the HTTP transport only forwards it to api.openai.com. */
+  prompt_cache_key?: string;
 }
 
 /**
@@ -35,10 +47,12 @@ export function buildProviderWirePayload(
   profile: ModelProfile
 ): ProviderRequestWirePayload {
   const unmaskedTools = req.tools.filter((t) => !t.masked);
-  const advertisedTools =
+  const limitedTools =
     profile.maxTools && unmaskedTools.length > profile.maxTools
       ? unmaskedTools.slice(0, profile.maxTools)
       : unmaskedTools;
+  // Code-point order (not locale order) keeps the tool block byte-identical across hosts.
+  const advertisedTools = [...limitedTools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
   const hasTools = advertisedTools.length > 0 && profile.toolCalling !== "none";
   const effectiveMaxOutput = Math.min(
@@ -46,7 +60,10 @@ export function buildProviderWirePayload(
     req.maxOutputTokens ?? profile.maxOutputTokens
   );
 
-  let systemPrompt = req.systemPrompt;
+  const cachingProfile = profile.promptCaching !== "none";
+  // Without prompt caching there is no prefix to protect, so keep a single system prompt.
+  let systemPrompt =
+    !cachingProfile && req.volatileContext ? `${req.systemPrompt}\n\n${req.volatileContext}` : req.systemPrompt;
   if (hasTools && profile.toolCalling === "text") {
     systemPrompt = `${systemPrompt}\n\n${renderToolsForTextModelPrompt(advertisedTools)}`;
   }
@@ -71,14 +88,24 @@ export function buildProviderWirePayload(
   }
 
   const converted = toWireMessages(req.messages, profile);
-  if (profile.promptCaching === "explicit") {
-    const summaryIdx = req.messages.findIndex((x) => x.info.summary);
-    if (summaryIdx !== -1 && converted[summaryIdx]) {
-      converted[summaryIdx] = {
-        ...converted[summaryIdx],
-        cache_control: { type: "ephemeral" },
-      };
+  const control = cacheControlFor();
+  if (profile.promptCaching === "explicit" && profile.wire === "anthropic") {
+    // At most four breakpoints: tools, system, compaction summary, end of persisted history.
+    const summaryIdx = req.messages.findIndex((x) => x.info.summary && !isEphemeralMessage(x));
+    if (summaryIdx !== -1) {
+      markBreakpoint(converted, req.messages.slice(0, summaryIdx + 1), profile, control);
     }
+    let end = req.messages.length;
+    while (end > 0 && isEphemeralMessage(req.messages[end - 1]!)) end--;
+    if (end > 0 && end - 1 !== summaryIdx) {
+      markBreakpoint(converted, req.messages.slice(0, end), profile, control);
+    }
+  }
+  if (cachingProfile && req.volatileContext) {
+    appendVolatileTail(converted, req.volatileContext, profile);
+  }
+  if (profile.promptCaching === "automatic" && req.sessionId) {
+    payload.prompt_cache_key = buildPromptCacheKey(req.tenantId, req.sessionId);
   }
 
   if (profile.wire === "anthropic") {
@@ -86,9 +113,7 @@ export function buildProviderWirePayload(
       {
         type: "text",
         text: systemPrompt,
-        ...(profile.promptCaching === "explicit"
-          ? { cache_control: { type: "ephemeral" } }
-          : {}),
+        ...(profile.promptCaching === "explicit" ? { cache_control: control } : {}),
       },
     ];
     payload.messages = converted;
@@ -119,7 +144,7 @@ export function buildProviderWirePayload(
         profile.promptCaching === "explicit" &&
         idx === advertisedTools.length - 1
       ) {
-        toolEntry.cache_control = { type: "ephemeral" };
+        toolEntry.cache_control = control;
       }
       return toolEntry;
     });
@@ -163,6 +188,8 @@ export interface RawProviderResponse {
     output?: number;
     reasoning_tokens?: number;
     cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+    prompt_tokens_details?: { cached_tokens?: number };
   };
 }
 
@@ -193,11 +220,28 @@ export interface ModelAgnosticProviderOptions {
     reason: string;
   }) => Promise<void> | void;
   onModelSwitch?: (fromModel: string, toModel: string, reason: string) => Promise<void> | void;
+  /** Called after each provider-reported turn on a caching model. */
+  onCacheMetrics?: (metrics: CacheMetricsEvent) => void;
+  minCacheHitRate?: number;
+}
+
+export interface CacheMetricsEvent {
+  sessionId: string;
+  runId: string;
+  model: string;
+  hitRate: number;
+  cacheRead: number;
+  cacheWrite: number;
+  /** True when a follow-up turn fell below the expected hit rate. */
+  low: boolean;
+  /** True when tools or the static system prompt changed since the previous turn. */
+  prefixChanged: boolean;
 }
 
 export class ModelAgnosticProviderAdapter implements ProviderAdapter {
   private opts: ModelAgnosticProviderOptions;
   private callCountersByRun = new Map<string, number>();
+  private prefixBySession = new Map<string, string>();
 
   constructor(opts: ModelAgnosticProviderOptions) {
     this.opts = opts;
@@ -317,7 +361,10 @@ export class ModelAgnosticProviderAdapter implements ProviderAdapter {
         input: raw.usage.prompt_tokens ?? raw.usage.input ?? 0,
         output: raw.usage.completion_tokens ?? raw.usage.output ?? 0,
         reasoning: raw.usage.reasoning_tokens,
-        cacheRead: raw.usage.cache_read_input_tokens,
+        cacheRead: raw.usage.cache_read_input_tokens ?? raw.usage.prompt_tokens_details?.cached_tokens,
+        ...(typeof raw.usage.cache_creation_input_tokens === "number"
+          ? { cacheWrite: raw.usage.cache_creation_input_tokens }
+          : {}),
         estimated: false,
       };
     } else {
@@ -327,6 +374,28 @@ export class ModelAgnosticProviderAdapter implements ProviderAdapter {
         output: Math.max(1, Math.ceil(outText.length / 4)),
         estimated: true,
       };
+    }
+
+    if (this.opts.onCacheMetrics && !usage.estimated && profile.promptCaching !== "none") {
+      const fingerprint = prefixFingerprint(req.systemPrompt, advertisedNames.slice().sort());
+      const previous = this.prefixBySession.get(req.sessionId);
+      this.prefixBySession.delete(req.sessionId);
+      this.prefixBySession.set(req.sessionId, fingerprint);
+      if (this.prefixBySession.size > 1_000) {
+        this.prefixBySession.delete(this.prefixBySession.keys().next().value!);
+      }
+      const hitRate = computeCacheHitRate(usage, profile.wire);
+      const followUp = req.messages.some((m) => m.info.role === "assistant" && m.parts.length > 0);
+      this.opts.onCacheMetrics({
+        sessionId: req.sessionId,
+        runId: req.runId,
+        model: modelUsed,
+        hitRate,
+        cacheRead: usage.cacheRead ?? 0,
+        cacheWrite: usage.cacheWrite ?? 0,
+        low: followUp && hitRate < (this.opts.minCacheHitRate ?? DEFAULT_MIN_HIT_RATE),
+        prefixChanged: previous !== undefined && previous !== fingerprint,
+      });
     }
 
     const price = this.opts.pricingPerMillion?.[modelUsed];

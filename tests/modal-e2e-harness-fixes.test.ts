@@ -485,9 +485,15 @@ test("Modal E2E fixes: v2 permission approval transitions to awaiting_permission
   }
 });
 
-test("Modal E2E fixes: Modal boot failure is reported without changing the runtime to local", async () => {
+// Lazy boot reports the failure at the first tool call; `eager` reports it at run start.
+for (const boot of ["lazy", "eager"]) test(`Modal E2E fixes: Modal boot failure is reported without changing the runtime to local (${boot})`, async () => {
+  const previousBoot = process.env.OH_SANDBOX_BOOT;
+  process.env.OH_SANDBOX_BOOT = boot;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "oh-modal-no-downgrade-"));
   const server = new OpenHarnessServer({ dataDir: root, workspaceRoot: root, defaultModel: "mock/demo", defaultRuntime: "modal" });
+  if (boot === "lazy") {
+    server.deps.provider.generateTurn = async () => ({ text: "", toolCalls: [{ id: "c1", name: "read_file", arguments: { path: "README.md" } }], usage: { input: 1, output: 1 } });
+  }
   let localCreateCalls = 0;
   server.providers.set("modal", { id: "modal", capabilities: {} as any, async health() { return { ok: true } as any; }, async create() { throw new Error("Modal sandbox failed to become healthy: boot timeout"); } } as any);
   const local = server.providers.get("local")!;
@@ -510,6 +516,8 @@ test("Modal E2E fixes: Modal boot failure is reported without changing the runti
     assert.equal((await server.stateStore.getSession("default", sessionId))?.runtime, "modal");
   } finally {
     await server.stop();
+    if (previousBoot === undefined) delete process.env.OH_SANDBOX_BOOT;
+    else process.env.OH_SANDBOX_BOOT = previousBoot;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

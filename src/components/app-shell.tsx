@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { usePathname } from "@/lib/router";
 import { AppProvider } from "@/lib/app-context";
 import { client } from "@/lib/client";
+import { OpenRouterReturn } from "./settings/openrouter-connect";
 import { Sidebar } from "./sidebar";
 import { Toasts } from "./toast";
 import { BrandLogo, Spinner } from "./ui";
@@ -76,6 +77,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         children
       ) : (
         <AppProvider>
+          <OpenRouterReturn />
           <a
             href="#oh-composer"
             className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-lg focus:bg-accent focus:px-3 focus:py-2 focus:text-xs focus:font-medium focus:text-accent-fg"

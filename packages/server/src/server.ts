@@ -1,3 +1,12 @@
+import { ChatGptAuth } from "./auth/chatgpt-oauth.ts";
+import {
+  createPkce,
+  exchangeOpenRouterCode,
+  isAllowedCallbackUrl,
+  OPENROUTER_API_BASE_URL,
+  OPENROUTER_PENDING_TTL_MS,
+  openRouterAuthorizeUrl,
+} from "./auth/openrouter-oauth.ts";
 import { InProcessLauncher } from "./worker/launcher.ts";
 import { sweepStalledRuns } from "./worker/sweeper.ts";
 import { createKeepalive } from "./keepalive.ts";
@@ -8,6 +17,7 @@ import { spawnSync } from "node:child_process";
 import { runSubagent } from "./subagents.ts";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import http from "node:http";
 import path from "node:path";
 import type {
@@ -30,6 +40,10 @@ import {
   FileSandboxRecordStore,
   getActiveSandboxDaemon,
   InProcessEventBus,
+  type EventBus,
+  type SqlQueryable,
+  RedisEventBus,
+  runPostgresMigrations,
   LayeredContextManager,
   LocalSandboxProvider,
   LocalStateStore,
@@ -42,7 +56,9 @@ import {
   ProviderHttpError,
   PostgresStateStore,
   RiskPolicyGate,
+  InvalidCronError,
   ScheduleManager,
+  type EnqueuedScheduledRun,
   SessionCheckpointManager,
   SkillsRegistry,
   RECOMMENDED_REMOTE_SKILLS,
@@ -106,6 +122,7 @@ type TenantProviderConfig = {
   models: TenantProviderModel[];
 };
 const TENANT_PROVIDERS_SETTING = "providers.v1";
+const OPENROUTER_PENDING_SETTING = "openrouter.pkce.v1";
 
 export interface OpenHarnessServerConfig {
   host?: string;
@@ -117,6 +134,8 @@ export interface OpenHarnessServerConfig {
   workspaceRoot?: string;
   isolateSessions?: boolean;
   databaseUrl?: string;
+  /** Enables the Redis event bus (also needs OPENHARNESS_REDIS=1 and a database). Defaults to REDIS_URL. */
+  redisUrl?: string;
   serverToken?: string;
   adminToken?: string;
   oidc?: OidcConfig;
@@ -276,7 +295,15 @@ export class OpenHarnessServer {
   readonly config: OpenHarnessServerConfig;
   readonly hostedIsolation: boolean;
   readonly stateStore: StateStore;
-  readonly eventBus: InProcessEventBus;
+  readonly eventBus: EventBus;
+  private pgPool?: {
+    end(): Promise<void>;
+    query: SqlQueryable["query"];
+    connect(): Promise<SqlQueryable & { release(): void }>;
+    on(event: string, cb: (err: Error) => void): unknown;
+  };
+  private redisBus?: RedisEventBus;
+  private initPromise?: Promise<void>;
   readonly jobQueue: JobQueue;
   readonly worker: DurableWorker;
   readonly runStateMachine: RunStateMachine;
@@ -284,6 +311,7 @@ export class OpenHarnessServer {
   readonly runWorker: DurableRunWorker;
   readonly launcher: InProcessLauncher;
   private sweepInterval?: NodeJS.Timeout;
+  private scheduleTimer?: NodeJS.Timeout;
   private readonly runAborts = new Map<string, AbortController>();
   private readonly takeoverResumeMessages = new Map<string, Message>();
   private readonly takeoverTimers = new Map<string, NodeJS.Timeout>();
@@ -295,6 +323,7 @@ export class OpenHarnessServer {
   readonly skillsRegistry: SkillsRegistry;
   readonly mcpManager: McpClientManager;
   readonly scheduleManager: ScheduleManager;
+  chatgptAuth = new ChatGptAuth();
   readonly sessions: CookieSessionStore;
   readonly oidc?: OidcVerifier;
   readonly sseLimiter = new SseLimiter();
@@ -306,6 +335,9 @@ export class OpenHarnessServer {
   readonly log = {
     info: (msg: string) => {
       if (process.env.NODE_ENV !== "test") console.log(this.redactLog(msg));
+    },
+    warn: (msg: string) => {
+      if (process.env.NODE_ENV !== "test") console.warn(this.redactLog(msg));
     },
     error: (meta: unknown, msg: string) => {
       if (process.env.NODE_ENV !== "test") {
@@ -341,6 +373,9 @@ export class OpenHarnessServer {
       if (!result || result.status < 200 || result.status >= 300) throw new Error(`Could not add ${found.info.name} to the sandbox workspace`);
       synced.add(id);
     }
+  }
+  private isRemoteRuntime(state: RunState): boolean {
+    return (state.runtime || this.defaultRuntime) === "modal";
   }
   private scheduleRunResume(tenantId: string, runId: string, admin: boolean, resume: () => Promise<unknown>): boolean {
     const acquired = this.runLimiter.tryAcquire(tenantId, runId, admin, false);
@@ -741,11 +776,32 @@ export class OpenHarnessServer {
       process.env.DATABASE_URL ??
       process.env.OPENHARNESS_DATABASE_URL;
 
-    this.stateStore = dbUrl
-      ? new PostgresStateStore({ connectionString: dbUrl })
-      : new LocalStateStore({ dataDir });
-    this.eventBus = new InProcessEventBus();
-    this.jobQueue = createJobQueue({ databaseUrl: dbUrl, dataDir });
+    if (dbUrl) {
+      if (process.env.OPENHARNESS_POSTGRES !== "1") {
+        throw new Error("DATABASE_URL is set but OPENHARNESS_POSTGRES=1 is not enabled; refusing to start.");
+      }
+      const { Pool } = createRequire(import.meta.url)("pg");
+      const pool = new Pool({ connectionString: dbUrl, max: Number(process.env.OPENHARNESS_PG_POOL_MAX ?? 10) });
+      // An idle client can fail (the database restarts, say). Log it; the pool replaces the client.
+      pool.on("error", (err: Error) => this.log.warn(`Postgres pool error: ${err.message}`));
+      this.pgPool = pool;
+      this.stateStore = new PostgresStateStore({ connectionString: dbUrl, pool });
+      this.jobQueue = createJobQueue({ databaseUrl: dbUrl, pool });
+    } else {
+      this.stateStore = new LocalStateStore({ dataDir });
+      this.jobQueue = createJobQueue({ dataDir });
+    }
+    const redisUrl = this.config.redisUrl ?? process.env.REDIS_URL ?? process.env.OPENHARNESS_REDIS_URL;
+    if (redisUrl && process.env.OPENHARNESS_REDIS === "1") {
+      if (!dbUrl) {
+        // Event sequence numbers come from the store; per-process files cannot be shared between nodes.
+        throw new Error("Redis event distribution needs a shared database: set DATABASE_URL as well as REDIS_URL.");
+      }
+      this.redisBus = new RedisEventBus({ redisUrl, channel: process.env.OPENHARNESS_REDIS_CHANNEL, onError: (err) => this.log.warn(`Redis event bus: ${err.message}`) });
+      this.eventBus = this.redisBus;
+    } else {
+      this.eventBus = new InProcessEventBus();
+    }
     this.secretStore = new EncryptedSecretStore({ dataDir });
     this.attachments = new AttachmentStore(dataDir);
     this.checkpointManager = new SessionCheckpointManager(this.stateStore);
@@ -797,6 +853,8 @@ export class OpenHarnessServer {
     if (this.hostedIsolation && pinnedModalUrl && pinnedModalKey) {
       this.defaultRuntime = "modal";
     }
+    // `OH_MODAL_ISOLATION=per-run` uses one Modal sandbox per run instead of the shared pinned hub.
+    const usePinnedHub = Boolean(pinnedModalUrl && pinnedModalKey) && process.env.OH_MODAL_ISOLATION !== "per-run";
 
     this.providers =
       this.config.providers ??
@@ -807,7 +865,7 @@ export class OpenHarnessServer {
         [
           "modal",
           (() => {
-            if (pinnedModalUrl && pinnedModalKey) {
+            if (usePinnedHub) {
               return new PinnedModalSandboxProvider({
                 endpointUrl: pinnedModalUrl,
                 sharedKey: pinnedModalKey,
@@ -835,7 +893,7 @@ export class OpenHarnessServer {
           })(),
         ],
       ]);
-    if (this.config.providers && pinnedModalUrl && pinnedModalKey) {
+    if (this.config.providers && usePinnedHub) {
       this.providers.set("modal", new PinnedModalSandboxProvider({
         endpointUrl: pinnedModalUrl,
         sharedKey: pinnedModalKey,
@@ -851,6 +909,7 @@ export class OpenHarnessServer {
       skillsRegistry: this.skillsRegistry,
       mcpManager: this.mcpManager,
       sandboxEnabled: Boolean(this.config.osEnforcedSandbox),
+      requiresRemoteSandbox: (s) => this.isRemoteRuntime(s),
       requestSandbox: async (handleId, method, route, body) => {
         const handle = this.activeSandboxes.get(handleId);
         if (handle?.transport) return handle.transport.request(method, route, body);
@@ -1073,6 +1132,12 @@ export class OpenHarnessServer {
         });
         this.eventBus.publish(env);
       },
+      onCacheMetrics: (m) => {
+        if (!m.low) return;
+        this.log.info(
+          `Low prompt cache hit rate ${(m.hitRate * 100).toFixed(1)}% (model ${m.model}, run ${m.runId}${m.prefixChanged ? ", tools or system prompt changed" : ""})`
+        );
+      },
       transport: (() => {
         const mockTransport = async (payload: any) => {
           const lastMsg = payload.messages?.at(-1);
@@ -1084,6 +1149,9 @@ export class OpenHarnessServer {
           };
         };
         const httpTransport = createHttpTransport(async (profile, model, tenantId) => {
+          if (model.startsWith("chatgpt/")) {
+            return this.resolveChatGptEndpoint(model, tenantId);
+          }
           if (model.startsWith("guest_")) {
             const match = await this.findTenantModelProvider(tenantId, model);
             if (!match) throw new ProviderHttpError(404, "Tenant provider model is not configured for this account");
@@ -1093,7 +1161,8 @@ export class OpenHarnessServer {
             try { apiKey = this.secretStore.decryptValue(match.provider.encryptedApiKey); } catch {
               throw new ProviderHttpError(401, "Tenant provider credential could not be decrypted");
             }
-            return { baseUrl: safeBaseUrl.toString().replace(/\/+$/, ""), apiKey };
+            // The harness ID is an encoded per-tenant alias; upstream needs the provider's own model name.
+            return { baseUrl: safeBaseUrl.toString().replace(/\/+$/, ""), apiKey, model: match.model.id };
           }
           if (profile.apiKeyEnv === "MUSE_GLIMMER_API_KEY" && process.env.MUSE_GLIMMER_BASE_URL) {
             const providers = this.readUserSettings().providers as Record<string, any> | undefined;
@@ -1366,6 +1435,9 @@ export class OpenHarnessServer {
       },
       signalFor: (runId) => this.runAborts.get(runId)?.signal,
       ensureSandbox: hooks.ensureSandbox,
+      // Remote sandboxes cost money to boot. Attachments must be synced up front, so those runs stay eager.
+      deferSandbox: (s) =>
+        this.isRemoteRuntime(s) && !s.attachmentIds?.length && process.env.OH_SANDBOX_BOOT !== "eager",
       onCreateCheckpoint: hooks.onCreateCheckpoint,
       onRunVerification: hooks.onRunVerification,
       onRunReviewer: hooks.onRunReviewer,
@@ -1392,34 +1464,132 @@ export class OpenHarnessServer {
     });
     this.launcher = new InProcessLauncher({ worker: this.runWorker, keepalive });
     this.scheduleManager = new ScheduleManager({
-      onEnqueueRun: async (req) => {
-        const sessionId = `sess_${req.runId}`;
-        const tenantId = req.tenantId ?? this.config.serviceTenantId ?? "default";
-        await this.stateStore.saveSession(tenantId, {
-          id: sessionId,
-          title: `Scheduled: ${req.prompt.slice(0, 40)}`,
-          agent: req.agent,
-          model: this.getDefaultModel() ?? "",
-          runtime: this.defaultRuntime,
-          status: "queued",
-          mode: req.mode,
-          runId: req.runId,
-          tainted: req.tainted,
-          updatedAt: Date.now(),
-        });
-        await this.jobQueue.enqueue({
-          id: `job_${req.runId}`,
-          runId: req.runId,
-          sessionId,
-          tenantId,
-          prompt: textOrEmpty(req.prompt),
-          agent: req.agent,
-          model: this.getDefaultModel() ?? "",
-          mode: req.mode,
-        });
-        return { runId: req.runId, sessionId };
+      store: this.stateStore,
+      secrets: {
+        encrypt: (value) => this.secretStore.encryptValue(value),
+        decrypt: (value) => this.secretStore.decryptValue(value),
+      },
+      onEnqueueRun: (req) => this.startScheduledRun(req),
+      resolveRunStatus: async (tenantId, runId) => {
+        const run = this.runStateMachine.getRun(runId) ?? (await this.stateStore.getRun(tenantId, runId));
+        if (!run) return "failed";
+        if (run.status === "completed") return "completed";
+        return run.status === "failed" || run.status === "cancelled" ? "failed" : "running";
       },
     });
+  }
+
+  /** Exchanges the code and saves the key as the tenant's private "openrouter" provider. */
+  private async finishOpenRouterConnect(tenantId: string, code: unknown, state: unknown) {
+    const pending = (await this.stateStore.getTenantSetting(tenantId, OPENROUTER_PENDING_SETTING)) as
+      | { state: string; verifier: string; expiresAt: number }
+      | null;
+    if (typeof code !== "string" || !code || typeof state !== "string" || !pending || !safeEqual(state, pending.state) || pending.expiresAt < Date.now()) {
+      return { status: 400, body: { error: "This connection request is unknown or has expired. Start again." } };
+    }
+    await this.stateStore.deleteTenantSetting(tenantId, OPENROUTER_PENDING_SETTING);
+    const providers = await this.getTenantProviderConfigs(tenantId);
+    const existing = providers.find((provider) => provider.id === "openrouter");
+    if (!existing && providers.length >= 10) {
+      return { status: 400, body: { error: "An account can save up to 10 providers." } };
+    }
+    let key: string;
+    try {
+      key = await exchangeOpenRouterCode(code, this.secretStore.decryptValue(pending.verifier));
+    } catch (error) {
+      return { status: 502, body: { error: (error as Error).message } };
+    }
+    const next: TenantProviderConfig = {
+      id: "openrouter",
+      name: "OpenRouter",
+      baseUrl: OPENROUTER_API_BASE_URL,
+      encryptedApiKey: this.secretStore.encryptValue(key),
+      models: existing?.models ?? [{ id: "openrouter/auto", name: "OpenRouter Auto", contextWindow: 128_000 }],
+    };
+    const updated = [...providers.filter((provider) => provider.id !== next.id), next];
+    await this.stateStore.setTenantSetting(tenantId, TENANT_PROVIDERS_SETTING, updated);
+    return { status: 200, body: this.publicTenantProviders([next])[0] };
+  }
+
+  /** A personal plan token is only for the single local owner of this server. */
+  private chatGptAllowed(tenantId: string | undefined): boolean {
+    return (
+      !this.hostedIsolation &&
+      !this.config.oidc && // OIDC users can share the default tenant.
+      this.config.loopback !== false &&
+      (tenantId ?? "default") === (this.config.serviceTenantId ?? "default")
+    );
+  }
+
+  private async resolveChatGptEndpoint(model: string, tenantId: string | undefined) {
+    const refuse = (status: number, message: string) => {
+      const error = new ProviderHttpError(status, message);
+      error.terminal = true;
+      return error;
+    };
+    if (!this.chatGptAllowed(tenantId)) {
+      throw refuse(403, "ChatGPT plan models are only available on a local, single-user server.");
+    }
+    let apiKey: string;
+    try {
+      apiKey = await this.chatgptAuth.getAccessToken();
+    } catch (error) {
+      throw refuse(401, (error as Error).message);
+    }
+    return {
+      baseUrl: this.chatgptAuth.endpoints.apiBaseUrl,
+      apiKey,
+      model: model.slice("chatgpt/".length),
+      subscription: true,
+    };
+  }
+
+  /** Starts a scheduled run on the same durable path as an async prompt. */
+  private async startScheduledRun(req: EnqueuedScheduledRun): Promise<{ runId: string; sessionId: string }> {
+    const tenantId = req.tenantId ?? this.config.serviceTenantId ?? "default";
+    const sessionId = `sess_${req.runId}`;
+    const acquired = this.runLimiter.tryAcquire(tenantId, req.runId, req.requestedByAdmin === true);
+    if (!acquired.ok) throw new HttpError(acquired.status, acquired.error);
+    try {
+      const model = this.getDefaultModel();
+      await this.stateStore.saveSession(tenantId, {
+        id: sessionId,
+        title: `Scheduled: ${req.prompt.slice(0, 40)}`,
+        agent: req.agent,
+        model,
+        runtime: this.defaultRuntime,
+        status: "queued",
+        mode: req.mode,
+        runId: req.runId,
+        tainted: req.tainted,
+        updatedAt: Date.now(),
+        usage: { input: 0, output: 0 },
+        cost: 0,
+      });
+      const message: Message = {
+        info: { id: `msg_u_${req.runId}`, role: "user" },
+        createdAt: Date.now(),
+        parts: [{ type: "text", text: req.prompt }],
+      };
+      await this.stateStore.saveMessage(tenantId, sessionId, message);
+      await this.emitter.emit(tenantId, sessionId, { type: "message.updated", sessionId, message });
+      const { run } = await this.runWorker.enqueueAndStart({
+        runId: req.runId,
+        sessionId,
+        tenantId,
+        prompt: req.prompt,
+        agent: req.agent,
+        model,
+        runtime: this.defaultRuntime,
+        mode: req.mode,
+        taintSources: req.tainted ? req.taintSources : undefined,
+      });
+      this.launcher.launch(run.id);
+      return { runId: run.id, sessionId };
+    } catch (err) {
+      this.releaseRunSlot(tenantId, req.runId);
+      throw err;
+    }
   }
 
   private redactLog(input: string): string {
@@ -1432,7 +1602,30 @@ export class OpenHarnessServer {
     return out;
   }
 
+  /**
+   * Prepares shared infrastructure: Postgres migrations (under an advisory lock, so nodes starting together take
+   * turns) and the Redis subscription. Safe to call more than once; `start()` calls it.
+   */
+  init(): Promise<void> {
+    this.initPromise ??= (async () => {
+      const pool = this.pgPool;
+      if (pool) {
+        const client = await pool.connect();
+        try {
+          await client.query("SELECT pg_advisory_lock($1)", [7_021_000_001]);
+          await runPostgresMigrations(client);
+        } finally {
+          await client.query("SELECT pg_advisory_unlock($1)", [7_021_000_001]).catch(() => undefined);
+          client.release();
+        }
+      }
+      await this.redisBus?.ready();
+    })();
+    return this.initPromise;
+  }
+
   async start(): Promise<void> {
+    await this.init();
     if (!this.config.adminToken && !process.env.OPENHARNESS_ADMIN_TOKEN && this.config.loopback !== false) {
       const dataDir = this.config.dataDir ?? ".openharness";
       fs.mkdirSync(dataDir, { recursive: true });
@@ -1457,6 +1650,51 @@ export class OpenHarnessServer {
       }
     }, 60_000);
     this.sweepInterval.unref?.();
+    // Cron schedules fire from here. Run it on one node only: slots are claimed inside this process.
+    if (process.env.OH_SCHEDULER_TICK !== "off") {
+      this.scheduleTimer = setInterval(() => void this.tickSchedules(), 30_000);
+      this.scheduleTimer.unref?.();
+    }
+  }
+
+  private async tickSchedules(): Promise<void> {
+    try {
+      const { fired, skipped } = await this.scheduleManager.tick();
+      for (const run of fired) this.log.info(`Cron schedule ${run.scheduleId} started run ${run.runId}`);
+      for (const item of skipped) this.log.info(`Cron schedule ${item.scheduleId} did not run: ${item.reason}`);
+    } catch (err) {
+      this.log.error({ err }, "schedule tick failed");
+    }
+  }
+
+  /**
+   * Public entry point for `POST /v1/schedules/:id/webhook`. There is no session: the HMAC signature is the
+   * credential, and every failure looks the same.
+   */
+  async handleScheduleWebhook(
+    scheduleId: string,
+    headers: Record<string, string | string[] | undefined>,
+    rawBody: Buffer
+  ): Promise<{ status: number; body: unknown }> {
+    const header = (name: string) => {
+      const value = headers[name];
+      return Array.isArray(value) ? value[0] : value;
+    };
+    const verified = await this.scheduleManager.verifyWebhook(scheduleId, {
+      timestamp: header("x-openharness-timestamp"),
+      signature: header("x-openharness-signature"),
+      body: rawBody,
+    });
+    if (!verified) return { status: 401, body: { error: "Invalid webhook signature" } };
+    try {
+      const res = await this.scheduleManager.triggerSchedule(scheduleId, `${verified.tenantId}:default`, {
+        tenantId: verified.tenantId,
+      });
+      return { status: res.triggered ? 202 : 409, body: res };
+    } catch (err) {
+      if (err instanceof HttpError) return { status: err.status, body: { error: err.message } };
+      throw err;
+    }
   }
 
   async stop(): Promise<void> {
@@ -1467,6 +1705,10 @@ export class OpenHarnessServer {
       clearInterval(this.sweepInterval);
       this.sweepInterval = undefined;
     }
+    if (this.scheduleTimer) {
+      clearInterval(this.scheduleTimer);
+      this.scheduleTimer = undefined;
+    }
     for (const handle of this.activeSandboxes.values()) {
       const provider = this.providers.get(handle.providerId);
       try { await provider?.destroy(handle); } catch { /* Continue shutting down other handles. */ }
@@ -1474,6 +1716,8 @@ export class OpenHarnessServer {
     this.activeSandboxes.clear();
     await this.mcpManager.close();
     (this.stateStore as { close?: () => void }).close?.();
+    await this.redisBus?.close();
+    await this.pgPool?.end();
   }
 
   getAdminTokenPath(): string | undefined {
@@ -1714,9 +1958,25 @@ export class OpenHarnessServer {
       );
     };
 
+    // Events from other nodes can arrive out of order. Writing 6 before 5 would make `write` drop 5, so with a
+    // distributed bus each live event waits behind a store read of anything below it (see EventBus.distributed).
+    const distributed = (this.eventBus as { distributed?: boolean }).distributed === true;
+    let ordered: Promise<void> = Promise.resolve();
+    const live = (e: EventEnvelope) => {
+      if (!distributed) return write(e);
+      ordered = ordered
+        .then(async () => {
+          if (e.event.type !== "part.delta" && e.seq > last + 1) {
+            const missing = await this.stateStore.listEventsAfter(id.tenantId, last, sessionId);
+            for (const earlier of missing) if (earlier.seq < e.seq) write(earlier);
+          }
+          write(e);
+        })
+        .catch(() => write(e));
+    };
     const unsubscribe = this.eventBus.subscribe(
       { tenantId: id.tenantId, sessionId },
-      (e) => (replaying ? pending.push(e) : write(e))
+      (e) => (replaying ? pending.push(e) : live(e))
     );
 
     const rawHistorical = await this.stateStore.listEventsAfter(
@@ -1734,7 +1994,7 @@ export class OpenHarnessServer {
     }
     for (const e of historical) write(e);
     replaying = false;
-    for (const e of pending) write(e);
+    for (const e of pending) live(e);
 
     res.write("retry: 1000\n\n");
     const ping = setInterval(() => {
@@ -1773,7 +2033,7 @@ export class OpenHarnessServer {
           components: {
             server: "ready",
             defaultRuntime: this.defaultRuntime,
-            sandboxMode: process.env.OH_MODAL_SANDBOX_URL?.trim() ? "pinned-hub" : "dynamic",
+            sandboxMode: process.env.OH_MODAL_SANDBOX_URL?.trim() && process.env.OH_MODAL_ISOLATION !== "per-run" ? "pinned-hub" : "dynamic",
           },
         },
       };
@@ -2116,6 +2376,25 @@ export class OpenHarnessServer {
       return { status: 200, body: { deleted: true } };
     }
 
+    if (method === "POST" && (pathname === "/v1/auth/openrouter/start" || pathname === "/v1/auth/openrouter/exchange")) {
+      if (this.hostedIsolation && !process.env.OPENHARNESS_SECRET_KEY) {
+        return { status: 503, body: { error: "Personal provider keys are unavailable until the server's OPENHARNESS_SECRET_KEY is configured." } };
+      }
+      if (pathname.endsWith("/start")) {
+        if (!isAllowedCallbackUrl(body?.callbackUrl)) {
+          return { status: 400, body: { error: "callbackUrl must be HTTPS, or HTTP on localhost." } };
+        }
+        const pkce = createPkce();
+        await this.stateStore.setTenantSetting(tenantId, OPENROUTER_PENDING_SETTING, {
+          state: pkce.state,
+          verifier: this.secretStore.encryptValue(pkce.verifier),
+          expiresAt: Date.now() + OPENROUTER_PENDING_TTL_MS,
+        });
+        return { status: 200, body: { authorizeUrl: openRouterAuthorizeUrl(body.callbackUrl, pkce.challenge, pkce.state) } };
+      }
+      return this.finishOpenRouterConnect(tenantId, body?.code, body?.state);
+    }
+
     // --- Catalog routes ---
     if (method === "GET" && pathname === "/v1/info") {
       return {
@@ -2409,6 +2688,24 @@ export class OpenHarnessServer {
           });
         }
       }
+      if (this.chatGptAllowed(tenantId)) {
+        let plan: ReturnType<ChatGptAuth["status"]> | undefined;
+        try {
+          plan = this.chatgptAuth.status();
+        } catch (err) {
+          this.log.info(`ChatGPT sign-in unavailable: ${(err as Error).message}`);
+        }
+        for (const model of plan?.planUsage ? plan.models : []) {
+          const id = `chatgpt/${model.slug}`;
+          modelMap.set(id, {
+            id,
+            name: model.name,
+            provider: "ChatGPT plan",
+            contextWindow: resolveModelProfile(id).contextWindow,
+            isDefault: id === defaultModelId,
+          });
+        }
+      }
       return { status: 200, body: Array.from(modelMap.values()) };
     }
 
@@ -2497,7 +2794,10 @@ export class OpenHarnessServer {
           ? [(part.input as { path: string }).path]
           : []
       ));
-      const systemPrompt = contextManager.buildStableSystemPrompt(promptState, touchedPaths);
+      const systemPrompt = [
+        contextManager.buildStableSystemPrompt(promptState, touchedPaths),
+        contextManager.buildVolatileContext(promptState),
+      ].filter(Boolean).join("\n\n");
       const effCfg = contextManager.resolveEffectiveConfig({ model: modelId });
       const contextWindow = contextManager.resolveContextWindow(modelId, { model: modelId });
       const triggerAt = contextManager.getTriggerTokens(contextWindow, effCfg);
@@ -2588,7 +2888,10 @@ export class OpenHarnessServer {
       });
       const effCfg = manualManager.resolveEffectiveConfig({ model: modelId });
       const contextWindow = manualManager.resolveContextWindow(modelId, { model: modelId });
-      const systemPrompt = manualManager.buildStableSystemPrompt(synthState);
+      const systemPrompt = [
+        manualManager.buildStableSystemPrompt(synthState),
+        manualManager.buildVolatileContext(synthState),
+      ].filter(Boolean).join("\n\n");
       const cleared = manualManager.clearOldToolResults(transcript.messages, sessionWorkspaceRoot);
       const tokensBefore = manualManager.estimateTranscriptTokens(systemPrompt, cleared);
       const keepTailCount = Math.min(
@@ -3452,12 +3755,21 @@ export class OpenHarnessServer {
         return { status: 403, body: { error: "Forbidden: guest sessions cannot access schedules" } };
       }
     }
+    // Without a configured key, "encrypted" hosted secrets would use the public development key.
+    const cannotStoreSecrets = this.hostedIsolation && !process.env.OPENHARNESS_SECRET_KEY;
+    const secretKeyRequired = {
+      status: 503,
+      body: { error: "Webhook secrets are unavailable until the server's OPENHARNESS_SECRET_KEY is configured." },
+    };
     if (method === "GET" && pathname === "/v1/schedules") {
-      return { status: 200, body: this.scheduleManager.list(identity.admin ? undefined : tenantId) };
+      return { status: 200, body: await this.scheduleManager.list(identity.admin ? undefined : tenantId) };
     }
     if (method === "POST" && pathname === "/v1/schedules") {
       const payload = body ?? {};
-      const created = this.scheduleManager.create({
+      if (payload.webhookSecret && cannotStoreSecrets) return secretKeyRequired;
+      let created;
+      try {
+        created = await this.scheduleManager.create({
         tenantId,
         name: String(payload.name ?? "Scheduled Task"),
         cron: typeof payload.cron === "string" ? payload.cron : undefined,
@@ -3470,36 +3782,53 @@ export class OpenHarnessServer {
         sandboxSpec: payload.sandboxSpec as Record<string, unknown> | undefined,
         budget: payload.budget as Record<string, unknown> | undefined,
         concurrency: typeof payload.concurrency === "number" ? payload.concurrency : 1,
-      });
+        });
+      } catch (err) {
+        if (err instanceof InvalidCronError) return { status: 400, body: { error: err.message } };
+        throw err;
+      }
       return { status: 201, body: created };
     }
     const schedTriggerMatch = pathname.match(/^\/v1\/schedules\/([^/]+)\/trigger$/);
     if (method === "POST" && schedTriggerMatch) {
       const schedId = schedTriggerMatch[1]!;
-      const existing = this.scheduleManager.get(schedId);
-      if (!existing || (!identity.admin && (existing.tenantId ?? "default") !== tenantId)) {
+      const existing = await this.scheduleManager.get(schedId, identity.admin ? undefined : tenantId);
+      if (!existing) {
         return { status: 404, body: { error: "Not found" } };
       }
-      const res = await this.scheduleManager.triggerSchedule(schedId, `${existing.tenantId ?? "default"}:default`);
-      return { status: res.triggered ? 202 : 409, body: res };
+      try {
+        const res = await this.scheduleManager.triggerSchedule(schedId, `${existing.tenantId ?? "default"}:default`, {
+          tenantId: existing.tenantId,
+          admin: identity.admin === true,
+        });
+        return { status: res.triggered ? 202 : 409, body: res };
+      } catch (err) {
+        if (err instanceof HttpError) return { status: err.status, body: { error: err.message } };
+        throw err;
+      }
     }
     const schedIdMatch = pathname.match(/^\/v1\/schedules\/([^/]+)$/);
     if (schedIdMatch) {
       const schedId = schedIdMatch[1]!;
-      const existing = this.scheduleManager.get(schedId);
-      if (!existing || (!identity.admin && (existing.tenantId ?? "default") !== tenantId)) {
+      const existing = await this.scheduleManager.get(schedId, identity.admin ? undefined : tenantId);
+      if (!existing) {
         return { status: 404, body: { error: "Not found" } };
       }
       if (method === "GET") {
         return { status: 200, body: existing };
       }
       if (method === "PATCH") {
-        const { tenantId: _ignoreTenant, ...safePatch } = (body ?? {}) as Record<string, unknown>;
-        const s = this.scheduleManager.update(schedId, safePatch);
-        return s ? { status: 200, body: s } : { status: 404, body: { error: "Not found" } };
+        if (body?.webhookSecret && cannotStoreSecrets) return secretKeyRequired;
+        try {
+          const s = await this.scheduleManager.update(schedId, (body ?? {}) as Record<string, unknown>, existing.tenantId);
+          return s ? { status: 200, body: s } : { status: 404, body: { error: "Not found" } };
+        } catch (err) {
+          if (err instanceof InvalidCronError) return { status: 400, body: { error: err.message } };
+          throw err;
+        }
       }
       if (method === "DELETE") {
-        this.scheduleManager.delete(schedId);
+        await this.scheduleManager.delete(schedId, existing.tenantId);
         return { status: 204, body: {} };
       }
     }

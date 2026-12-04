@@ -68,6 +68,14 @@ test("guest provider credentials are encrypted, write-only, and isolated by gues
     assert.equal((listA.body as any[]).length, 1);
     assert.deepEqual(listB.body, []);
 
+    const started = await app.handleAuthenticatedRequest(identityA, "POST", url("/v1/auth/openrouter/start"), {}, {
+      callbackUrl: "https://openharness.test/settings",
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    const state = new URL((started.body as { authorizeUrl: string }).authorizeUrl).searchParams.get("state");
+    const stolen = await app.handleAuthenticatedRequest(identityB, "POST", url("/v1/auth/openrouter/exchange"), {}, { code: "c", state });
+    assert.equal(stolen.status, 400, "one guest cannot finish another guest's sign-in");
+
     const stored = await app.stateStore.getTenantSetting(identityA.tenantId, "providers.v1");
     assert.ok(JSON.stringify(stored).includes("v1."));
     assert.equal(JSON.stringify(stored).includes("secret-guest-key"), false);

@@ -150,7 +150,9 @@ test("pinned hub backgrounds foreground dev servers, rewrites preview navigation
   try {
     assert.equal((await call("POST", "/sessions/init", {})).status, 200);
     if (process.platform !== "win32") {
-      assert.equal(fs.statSync(path.join(workspaces, sandboxId)).mode & 0o777, 0o700);
+      // The session directory itself is 0o711 when the hub runs as root (each session's uid must be able to reach its own
+      // subdirectories), so the privacy boundary is the workspace directory, which is 0o700 either way.
+      assert.equal(fs.statSync(path.join(workspaces, sandboxId, "workspace")).mode & 0o777, 0o700);
     }
 
     await call("POST", "/files/create", { path: "hello.py", content: "print('hello')\n" });

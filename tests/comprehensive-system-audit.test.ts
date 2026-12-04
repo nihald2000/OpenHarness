@@ -349,7 +349,9 @@ test("4. Context Overflow Shrink Cascade, Hard Reset, Anthropic Cache Breakpoint
     type: "ephemeral",
   });
   assert.deepEqual(wire.tools?.[0]?.cache_control, { type: "ephemeral" });
-  assert.deepEqual(wire.messages?.[0]?.cache_control, { type: "ephemeral" });
+  // Anthropic accepts cache_control on content blocks only, never on the message object.
+  assert.equal(wire.messages?.[0]?.cache_control, undefined);
+  assert.deepEqual((wire.messages?.[0]?.content as Array<Record<string, unknown>>).at(-1)?.cache_control, { type: "ephemeral" });
 
   // 4b. Context overflow shrink steps (85%, 70%, 50%, 35%) and 5-attempt 80% hard reset
   const ctxMgr = new LayeredContextManager({ contextWindow: 8000 });
