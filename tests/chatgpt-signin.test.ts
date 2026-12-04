@@ -160,7 +160,8 @@ test("first sign-in registers a client, verifies the ID token and stores it priv
       email: "owner@example.com",
       models: [{ slug: "plan-model", name: "Plan Model" }],
     });
-    assert.equal(fs.statSync(auth.file).mode & 0o777, 0o600);
+    // Windows has no POSIX modes (files report 0o666); there the profile directory's ACL is the protection.
+    if (process.platform !== "win32") assert.equal(fs.statSync(auth.file).mode & 0o777, 0o600);
 
     const again = await signIn(mock, auth, null);
     assert.equal(again.seen.url!.searchParams.get("client_id"), "client-issued");
